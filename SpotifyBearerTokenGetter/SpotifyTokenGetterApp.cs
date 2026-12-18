@@ -67,7 +67,7 @@ internal sealed class SpotifyTokenGetterApp
         this._clientSecret = spotifyApp?.ClientSecret;
     }
 
-    private async void OnAuthorizationCodeReceived(object sender, AuthorizationCodeResponse response)
+    private async Task OnAuthorizationCodeReceived(object sender, AuthorizationCodeResponse response)
     {
         try
         {
@@ -94,7 +94,7 @@ internal sealed class SpotifyTokenGetterApp
         }
     }
 
-    private async void OnErrorReceived(object sender, string error, string? state)
+    private async Task OnErrorReceived(object sender, string error, string? state)
     {
         Console.WriteLine($"Aborting authorization, error received: {error}");
         if (this._server is not null) await this._server.Stop();
