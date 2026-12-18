@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Show dotnet info
+        run: dotnet --info
+
+      - name: Build
+        run: dotnet build TelegramMusicStatus.sln -c Release
+
+      - name: Test
+        run: dotnet test TelegramMusicStatus.sln -c Release --no-build --verbosity normal

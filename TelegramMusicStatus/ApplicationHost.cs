@@ -1,13 +1,12 @@
 using Microsoft.Extensions.DependencyInjection;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Services;
-using Timer = System.Timers.Timer;
 
 namespace TelegramMusicStatus;
 
 internal sealed class ApplicationHost
 {
-    private Timer? _timer;
+    private readonly CancellationTokenSource _cts = new();
     private IConfig<MainConfig>? _config;
     private ITelegramStatusService? _telegramService;
     private ISpotifyMusicService? _spotifyService;
@@ -17,6 +16,7 @@ internal sealed class ApplicationHost
     private int _interval;
     private int _waitInterval;
     private bool _isWaitMode;
+    private bool _initialized;
 
     internal async Task RunAsync()
     {
@@ -32,6 +32,7 @@ internal sealed class ApplicationHost
 
             this._telegramService = serviceProvider.GetRequiredService<ITelegramStatusService>();
             await this._telegramService.InitializeAsync();
+            this._initialized = true;
             this._spotifyService = serviceProvider.GetService<ISpotifyMusicService>();
             this._lastFmService = serviceProvider.GetService<ILastFmService>();
             this._yandexMusicService = serviceProvider.GetService<IYandexMusicService>();
@@ -43,20 +44,59 @@ internal sealed class ApplicationHost
             this._waitInterval = this._config.Entries.Settings.WaitInterval is >= 20 and <= 600
                 ? this._config.Entries.Settings.WaitInterval * 1000
                 : this._interval * 2;
-            this._timer = new Timer(this._interval);
-            this._timer.Elapsed += (_, _) => _ = this.OnTimerElapsedAsync();
-            await this.OnTimerElapsedAsync();
-            this._timer.Start();
-            await Task.Delay(-1);
+
+            while (!this._cts.IsCancellationRequested)
+            {
+                await this.OnTickAsync();
+                if (this._cts.IsCancellationRequested) break;
+
+                var delay = this._isWaitMode ? this._waitInterval : this._interval;
+                try
+                {
+                    await Task.Delay(delay, this._cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Error during initialization: {ex.Message}");
             throw;
         }
+        finally
+        {
+            if (this._initialized) await this.ShutdownAsync();
+            this._cts.Dispose();
+        }
     }
 
-    private async Task OnTimerElapsedAsync()
+    /// <summary>
+    ///     First Ctrl+C requests a graceful shutdown; a second one force-quits.
+    /// </summary>
+    internal void OnConsoleCancelKeyPress(object? sender, ConsoleCancelEventArgs? e)
+    {
+        if (this._cts.IsCancellationRequested)
+        {
+            if (e is not null) e.Cancel = false;
+            return;
+        }
+
+        if (e is not null) e.Cancel = true;
+        Utils.WriteLine("Shutdown requested. Press Ctrl+C again to force quit.");
+        try
+        {
+            this._cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The host already finished; nothing left to cancel.
+        }
+    }
+
+    private async Task OnTickAsync()
     {
         try
         {
@@ -64,24 +104,11 @@ internal sealed class ApplicationHost
             {
                 Utils.WriteLine(
                     "All music sources are disabled. Set SpotifyAccount, LastFmApi, and/or YandexMusicAccount in config.json.");
-                this.OnConsoleCancelKeyPress(null, null);
+                this.RequestShutdown();
                 return;
             }
 
-            var isPlaying = false;
-            if (this._musicService is not null)
-            {
-                try
-                {
-                    isPlaying = this._spotifyService is not null && await this._musicService.SpotifyTask() ||
-                                this._lastFmService is not null && await this._musicService.LastFmTask() ||
-                                this._yandexMusicService is not null && await this._musicService.YandexMusicTask();
-                }
-                catch (Exception ex)
-                {
-                    Utils.WriteLine($"Error in music service task: {ex.Message}");
-                }
-            }
+            var isPlaying = this._musicService is not null && await this._musicService.UpdateStatusAsync();
 
             if (isPlaying)
             {
@@ -90,7 +117,11 @@ internal sealed class ApplicationHost
             }
 
             var settings = this._config?.Entries.Settings;
-            if (settings is null || !settings.IsDeployed) await this.PausePrompt();
+            if (settings is null || !settings.IsDeployed)
+            {
+                if (!await this.PausePrompt()) return;
+            }
+
             if (!this._isWaitMode) await this.EnableWaitMode();
             if (this._telegramService is not null && settings is not null && settings.IsDefaultBioOnPause)
             {
@@ -106,30 +137,40 @@ internal sealed class ApplicationHost
         }
         catch (Exception ex)
         {
-            Utils.WriteLine($"Error in timer elapsed: {ex.Message}");
+            Utils.WriteLine($"Error in status update: {ex.Message}");
         }
     }
 
-    private Task PausePrompt()
+    private Task<bool> PausePrompt()
     {
-        this._timer?.Stop();
         Utils.WriteLine("Music playback has paused. Do you want to continue? Y/N");
         var answer = Console.ReadLine();
         if (answer?.ToUpperInvariant() is "Y")
         {
             Utils.WriteLine("The application continued to run.");
-            this._timer?.Start();
+            return Task.FromResult(true);
         }
-        else this.OnConsoleCancelKeyPress(null, null);
 
-        return Task.CompletedTask;
+        this.RequestShutdown();
+        return Task.FromResult(false);
     }
 
-    internal async void OnConsoleCancelKeyPress(object? sender, ConsoleCancelEventArgs? e)
+    private void RequestShutdown()
     {
         try
         {
-            this._timer?.Stop();
+            this._cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already shut down.
+        }
+    }
+
+    private async Task ShutdownAsync()
+    {
+        try
+        {
             if (this._telegramService is not null)
             {
                 try
@@ -140,11 +181,8 @@ internal sealed class ApplicationHost
                 {
                     Utils.WriteLine($"Error setting default bio on exit: {ex.Message}");
                 }
-            }
 
-            Utils.WriteLine("Closing the application gracefully...");
-            if (this._telegramService is not null)
-            {
+                Utils.WriteLine("Closing the application gracefully...");
                 try
                 {
                     await this._telegramService.Close();
@@ -159,16 +197,11 @@ internal sealed class ApplicationHost
         {
             Utils.WriteLine($"Error during shutdown: {ex.Message}");
         }
-        finally
-        {
-            Environment.Exit(0);
-        }
     }
 
     private Task EnableWaitMode()
     {
         this._isWaitMode = true;
-        this._timer!.Interval = this._waitInterval;
         Utils.WriteLine($"Wait mode enabled. Current interval is {this._waitInterval / 1000}s");
         return Task.CompletedTask;
     }
@@ -176,7 +209,6 @@ internal sealed class ApplicationHost
     private Task DisableWaitMode()
     {
         this._isWaitMode = false;
-        this._timer!.Interval = this._interval;
         Utils.WriteLine($"Wait mode disabled. Current interval is {this._interval / 1000}s");
         return Task.CompletedTask;
     }
@@ -186,6 +218,7 @@ internal sealed class ApplicationHost
         if (entries.SpotifyAccount is not null) services.AddSingleton<ISpotifyMusicService, SpotifyMusicService>();
         if (entries.LastFmApi is not null) services.AddSingleton<ILastFmService, LastFmService>();
         if (entries.YandexMusicAccount is not null) services.AddSingleton<IYandexMusicService, YandexMusicService>();
-        if (entries.SpotifyAccount is not null || entries.LastFmApi is not null || entries.YandexMusicAccount is not null) services.AddSingleton<ITasksService, TasksService>();
+        if (entries.SpotifyAccount is not null || entries.LastFmApi is not null || entries.YandexMusicAccount is not null)
+            services.AddSingleton<ITasksService, TasksService>();
     }
 }

@@ -22,11 +22,12 @@ public class TelegramStatusService : ITelegramStatusService
     private string? _currentBio;
     private readonly string? _playingIndicator;
     private readonly Timer _reloginTimer;
-    private bool _isAuthenticating = false;
+
+    private readonly SemaphoreSlim _authSemaphore = new(1, 1);
+    private readonly object _authStateLock = new();
     private DateTime _lastAuthAttempt = DateTime.MinValue;
     private DateTime _authBlockedUntil = DateTime.MinValue;
     private int _authRetryDelayMinutes = 5;
-    private readonly object _authLock = new();
 
     public TelegramStatusService(IConfig<MainConfig> config)
     {
@@ -48,7 +49,7 @@ public class TelegramStatusService : ITelegramStatusService
         }
 
         this._reloginTimer = new Timer(TimeSpan.FromHours(4).TotalMilliseconds);
-        this._reloginTimer.Elapsed += this.OnReloginTimerElapsed;
+        this._reloginTimer.Elapsed += (_, _) => _ = this.RunReloginCheckAsync();
     }
 
     public async Task InitializeAsync()
@@ -58,7 +59,7 @@ public class TelegramStatusService : ITelegramStatusService
         this._reloginTimer.Start();
     }
 
-    private async void OnReloginTimerElapsed(object? sender, System.Timers.ElapsedEventArgs e)
+    private async Task RunReloginCheckAsync()
     {
         try
         {
@@ -72,82 +73,104 @@ public class TelegramStatusService : ITelegramStatusService
 
     private async Task<bool> EnsureAuthenticated(bool reloginOnFailedResume = false)
     {
-        lock (this._authLock)
+        if (!await this._authSemaphore.WaitAsync(0))
         {
-            if (this._isAuthenticating)
-            {
-                Utils.WriteLine("Authentication already in progress, skipping...");
-                return false;
-            }
-
-            if (DateTime.UtcNow < this._authBlockedUntil)
-            {
-                var remaining = this._authBlockedUntil - DateTime.UtcNow;
-                Utils.WriteLine($"Auth blocked until {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC (remaining: {remaining.TotalMinutes:F1} minutes)");
-                return false;
-            }
-
-            var timeSinceLastAttempt = DateTime.UtcNow - this._lastAuthAttempt;
-            if (timeSinceLastAttempt.TotalMinutes < this._authRetryDelayMinutes && this._lastAuthAttempt != DateTime.MinValue)
-            {
-                Utils.WriteLine($"Too soon to retry auth. Next attempt in {this._authRetryDelayMinutes - timeSinceLastAttempt.TotalMinutes:F1} minutes");
-                return true;
-            }
-
-            this._isAuthenticating = true;
+            Utils.WriteLine("Authentication already in progress, skipping...");
+            return false;
         }
 
         try
         {
-            await this._telegramClient.LoginUserIfNeeded(null, reloginOnFailedResume);
-            this._authRetryDelayMinutes = 5;
-            Utils.WriteLine("Successfully authenticated with Telegram");
-            return true;
-        }
-        catch (RpcException ex) when (ex.Code == 420)
-        {
-            var waitSeconds = this.ExtractWaitTime(ex);
-            lock (this._authLock)
+            lock (this._authStateLock)
             {
-                this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
+                if (DateTime.UtcNow < this._authBlockedUntil)
+                {
+                    var remaining = this._authBlockedUntil - DateTime.UtcNow;
+                    Utils.WriteLine(
+                        $"Auth blocked until {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC (remaining: {remaining.TotalMinutes:F1} minutes)");
+                    return false;
+                }
+
+                var timeSinceLastAttempt = DateTime.UtcNow - this._lastAuthAttempt;
+                if (this._lastAuthAttempt != DateTime.MinValue &&
+                    timeSinceLastAttempt.TotalMinutes < this._authRetryDelayMinutes)
+                {
+                    Utils.WriteLine(
+                        $"Too soon to retry auth. Next attempt in {this._authRetryDelayMinutes - timeSinceLastAttempt.TotalMinutes:F1} minutes");
+                    return true;
+                }
             }
-            Utils.WriteLine($"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
-            return false;
-        }
-        catch (RpcException ex) when (ex.Code == 401 && !reloginOnFailedResume &&
-                                       (ex.Message.Contains("AUTH_KEY_UNREGISTERED") ||
-                                        ex.Message.Contains("SESSION_EXPIRED") ||
-                                        ex.Message.Contains("AUTH_KEY_INVALID")))
-        {
-            Utils.WriteLine($"Session expired ({ex.Message}). Attempting full re-login...");
-            return await this.EnsureAuthenticated(reloginOnFailedResume: true);
-        }
-        catch (RpcException ex)
-        {
-            lock (this._authLock)
+
+            var useRelogin = reloginOnFailedResume;
+            while (true)
             {
-                this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                try
+                {
+                    await this._telegramClient.LoginUserIfNeeded(null, useRelogin);
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = 5;
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine("Successfully authenticated with Telegram");
+                    return true;
+                }
+                catch (RpcException ex) when (ex.Code == 420)
+                {
+                    var waitSeconds = this.ExtractWaitTime(ex);
+                    lock (this._authStateLock)
+                    {
+                        this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine(
+                        $"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
+                    return false;
+                }
+                catch (RpcException ex) when (ex.Code == 401 && !useRelogin && this.IsSessionError(ex))
+                {
+                    // Retry inline with a full re-login instead of recursing:
+                    // a recursive call used to be rejected by the in-progress guard.
+                    Utils.WriteLine($"Session expired ({ex.Message}). Attempting full re-login...");
+                    useRelogin = true;
+                }
+                catch (RpcException ex)
+                {
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine($"Auth RPC error (code {ex.Code}): {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine($"Auth error: {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
+                    return false;
+                }
             }
-            Utils.WriteLine($"Auth RPC error (code {ex.Code}): {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            lock (this._authLock)
-            {
-                this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
-            }
-            Utils.WriteLine($"Auth error: {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
-            return false;
         }
         finally
         {
-            lock (this._authLock)
-            {
-                this._isAuthenticating = false;
-                this._lastAuthAttempt = DateTime.UtcNow;
-            }
+            this._authSemaphore.Release();
         }
+    }
+
+    private bool IsSessionError(RpcException ex)
+    {
+        return ex.Message.Contains("AUTH_KEY_UNREGISTERED") ||
+               ex.Message.Contains("SESSION_EXPIRED") ||
+               ex.Message.Contains("AUTH_KEY_INVALID");
     }
 
     private int ExtractWaitTime(RpcException ex)
@@ -171,10 +194,11 @@ public class TelegramStatusService : ITelegramStatusService
         catch (RpcException ex) when (ex.Code == 420)
         {
             var waitSeconds = this.ExtractWaitTime(ex);
-            lock (this._authLock)
+            lock (this._authStateLock)
             {
                 this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
             }
+
             Utils.WriteLine($"FLOOD_WAIT when updating bio: Blocked for {waitSeconds} seconds. Bio update skipped.");
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
@@ -271,9 +295,9 @@ public class TelegramStatusService : ITelegramStatusService
 
     public Task Close()
     {
-        this._reloginTimer?.Stop();
-        this._reloginTimer?.Dispose();
-        this._telegramClient?.Dispose();
+        this._reloginTimer.Stop();
+        this._reloginTimer.Dispose();
+        this._telegramClient.Dispose();
         return Task.CompletedTask;
     }
 

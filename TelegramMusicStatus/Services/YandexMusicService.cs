@@ -1,4 +1,3 @@
-using Swan;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Models;
 using Yandex.Music.Api;
@@ -42,7 +41,7 @@ public sealed class YandexMusicService : IYandexMusicService
             this._api.User.Authorize(this._storage, ym.Token);
 
             var auth = await this._api.User.GetUserAuthAsync(this._storage).ConfigureAwait(false);
-            Utils.WriteLine($"Getting player...\n Current Yandex user is {auth.Result.Account.Login.ToJson()}");
+            Utils.WriteLine($"Getting player...\n Current Yandex user is {Utils.ToJson(auth.Result.Account.Login)}");
 
             this._player = this._api.Ynison.GetPlayer(this._storage);
             this._player.Connect();
@@ -108,7 +107,7 @@ public sealed class YandexMusicService : IYandexMusicService
             {
                 await this.EnsurePlayerAsync().ConfigureAwait(false);
                 Utils.WriteLine("(Yandex Music)  STATUS IS NULL 2-ND TIME IN A ROW! " +
-                                $"[STATE]:{this._state?.ToJson() ?? "null"} [TIME_NOW]:{now} [PLAYER_STATE]:{this._player.State.PlayerState?.Status.ToJson()}");
+                                $"[STATE]:{Utils.ToJson(this._state)} [TIME_NOW]:{now} [PLAYER_STATE]:{Utils.ToJson(this._player.State.PlayerState?.Status)}");
                 return (false, null);
             }
 

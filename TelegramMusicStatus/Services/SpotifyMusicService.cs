@@ -1,4 +1,4 @@
-﻿using SpotifyAPI.Web;
+using SpotifyAPI.Web;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Models;
 
@@ -56,7 +56,7 @@ public class SpotifyMusicService : ISpotifyMusicService
         {
             FullTrack fullTrack => $"{fullTrack.Name} - {string.Join(", ", fullTrack.Artists.Select(a => a.Name))}",
             FullEpisode fullEpisode => $"{fullEpisode.Name} - {fullEpisode.Show.Name}",
-            _ => string.Empty
+            _ => null
         };
 
         return (currentlyPlaying.IsPlaying, bio);

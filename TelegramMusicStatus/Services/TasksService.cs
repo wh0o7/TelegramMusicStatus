@@ -1,82 +1,64 @@
 using TelegramMusicStatus.Config;
+using TelegramMusicStatus.Models;
 
 namespace TelegramMusicStatus.Services;
 
 public interface ITasksService
 {
-    Task<bool> SpotifyTask();
-    Task<bool> LastFmTask();
-    Task<bool> YandexMusicTask();
+    /// <summary>
+    ///     Checks the configured music sources in priority order and updates the
+    ///     Telegram bio of the first source that is currently playing.
+    /// </summary>
+    /// <returns><c>true</c> if any source reported playing.</returns>
+    Task<bool> UpdateStatusAsync();
 }
 
 public class TasksService : ITasksService
 {
     private readonly ITelegramStatusService _telegramService;
-    private readonly ISpotifyMusicService? _spotifyService;
-    private readonly ILastFmService? _lastFmService;
-    private readonly IYandexMusicService? _yandexMusicService;
     private readonly string? _playingIndicator;
+    private readonly List<(string Label, IMusicService Service)> _sources = [];
 
-    public TasksService(ITelegramStatusService telegramService, IConfig<MainConfig> config, IYandexMusicService? yandexMusicService = null, ILastFmService? lastFmService = null,
+    public TasksService(ITelegramStatusService telegramService, IConfig<MainConfig> config,
+        IYandexMusicService? yandexMusicService = null, ILastFmService? lastFmService = null,
         ISpotifyMusicService? spotifyService = null)
     {
         this._telegramService = telegramService;
-        this._yandexMusicService = yandexMusicService;
         this._playingIndicator = config.Entries.PlayingIndicator;
-        this._lastFmService = lastFmService;
-        this._spotifyService = spotifyService;
+
+        // Priority order: Spotify, then Last.fm, then Yandex Music.
+        if (spotifyService is not null) this._sources.Add(("Spotify", spotifyService));
+        if (lastFmService is not null) this._sources.Add(("LastFm", lastFmService));
+        if (yandexMusicService is not null) this._sources.Add(("YandexMusic", yandexMusicService));
     }
 
-    public async Task<bool> SpotifyTask()
+    public async Task<bool> UpdateStatusAsync()
     {
-        if (this._spotifyService is null) return false;
-        var status = await this._spotifyService.GetCurrentlyPlayingStatus();
-        if (status.Bio is null)
+        foreach (var (label, service) in this._sources)
         {
-            Utils.WriteLine("(Spotify)   Player paused.");
-            return false;
+            try
+            {
+                var status = await service.GetCurrentlyPlayingStatus();
+                if (status.Bio is null)
+                {
+                    Utils.WriteLine($"({label})   Player paused.");
+                    continue;
+                }
+
+                Utils.WriteLine(
+                    $"({label})   Current state is {(status.IsPlaying ? "playing" : "paused")}, now playing: {status.Bio}");
+
+                if (!status.IsPlaying) continue;
+                await this._telegramService.ChangeUserBio(Utils.FormatTrackInfo(status.Bio, this._playingIndicator));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // A failing source must not block the remaining ones.
+                Utils.WriteLine($"({label})   Error: {ex.Message}");
+            }
         }
 
-        Utils.WriteLine(
-            $"(Spotify)   Current state is {(status.IsPlaying ? "playing" : "paused")}, now playing: {status.Bio}");
-
-        if (!status.IsPlaying) return false;
-        await this._telegramService.ChangeUserBio(Utils.FormatTrackInfo(status.Bio, this._playingIndicator));
-        return true;
-    }
-
-    public async Task<bool> LastFmTask()
-    {
-        if (this._lastFmService is null) return false;
-        var status = await this._lastFmService.GetCurrentlyPlayingStatus();
-        if (status.Bio is null)
-        {
-            Utils.WriteLine("(Last Fm)   Player paused.");
-            return false;
-        }
-
-        Utils.WriteLine($"(LastFm)   Current state is {(status.IsPlaying ? "playing" : "paused")}, now playing: {status.Bio}");
-
-        if (!status.IsPlaying) return false;
-        await this._telegramService.ChangeUserBio(Utils.FormatTrackInfo(status.Bio, this._playingIndicator));
-        return true;
-    }
-
-    public async Task<bool> YandexMusicTask()
-    {
-        if (this._yandexMusicService is null) return false;
-        var status = await this._yandexMusicService.GetCurrentlyPlayingStatus();
-        if (status.Bio is null)
-        {
-            Utils.WriteLine("(Yandex Music)   Player paused.");
-            return false;
-        }
-
-        Utils.WriteLine(
-            $"(YandexMusic)   Current state is {(status.IsPlaying ? "playing" : "paused")}, now playing: {status.Bio}");
-
-        if (!status.IsPlaying) return false;
-        await this._telegramService.ChangeUserBio(Utils.FormatTrackInfo(status.Bio, this._playingIndicator));
-        return true;
+        return false;
     }
 }
