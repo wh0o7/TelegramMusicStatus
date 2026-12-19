@@ -3,6 +3,7 @@ using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Net;
 using TL;
 using WTelegram;
+using JsonArray = System.Text.Json.Nodes.JsonArray;
 using Timer = System.Timers.Timer;
 
 namespace TelegramMusicStatus.Services;
