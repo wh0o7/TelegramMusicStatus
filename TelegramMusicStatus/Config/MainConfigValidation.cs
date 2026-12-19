@@ -91,6 +91,12 @@ public static class MainConfigValidation
         }
 
         // --- publish delay ----------------------------------------------------
+        if (config.AllowNonAtomicConfigWrites)
+            warnings.Add(
+                "AllowNonAtomicConfigWrites is enabled — config writes fall back to a non-atomic in-place " +
+                "overwrite when the atomic rename fails (a concurrent writer may lose its change). " +
+                "Prefer mounting the config directory as a Docker volume and disabling this flag.");
+
         if (config.PublishDelaySeconds < 0)
             warnings.Add("PublishDelaySeconds is negative — using 0 (publish immediately).");
         else if (config.PublishDelaySeconds > 3600)

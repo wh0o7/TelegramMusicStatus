@@ -29,6 +29,15 @@ public sealed class ConfigStore
     public string FilePath { get; }
 
     /// <summary>
+    ///     Opt-in for the legacy in-place write fallback (used when the atomic rename fails
+    ///     with an <see cref="IOException" /> — typical for single-file Docker bind mounts).
+    ///     Disabled by default: the original config is then left untouched and the thrown
+    ///     error explains the migration. Deliberately NOT inferred from the environment —
+    ///     the user chooses it in config.json (<c>AllowNonAtomicConfigWrites</c>).
+    /// </summary>
+    public bool AllowInPlaceFallback { get; set; }
+
+    /// <summary>
     ///     Reads the config as a <see cref="JsonObject" />. A missing or blank file yields an
     ///     empty object (first run); a syntactically invalid file throws — corrupt content is
     ///     never silently replaced with an empty document.
@@ -113,24 +122,48 @@ public sealed class ConfigStore
             Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
         var wroteInPlace = false;
 
+        // Existing config keeps its permissions; a NEW file gets 0600 — never a
+        // world-readable default. The mode is applied right after the temp file is
+        // created and before its content is written, so secrets never sit world-readable,
+        // not even for a moment.
+        UnixFileMode? mode = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                mode = File.Exists(fullPath)
+                    ? File.GetUnixFileMode(fullPath)
+                    : UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+            catch (IOException)
+            {
+                // Filesystem without mode support — ignore, but never fail the write.
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
         try
         {
-            await File.WriteAllTextAsync(tempPath, json, ct).ConfigureAwait(false);
-
-            // Preserve the original unix permissions instead of resetting them to defaults.
-            if (!OperatingSystem.IsWindows() && File.Exists(fullPath))
+            await using (var tempStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
+                         FileShare.None, bufferSize: 4096, FileOptions.Asynchronous))
             {
-                try
+                if (mode is { } m)
                 {
-                    File.SetUnixFileMode(tempPath, File.GetUnixFileMode(fullPath));
+                    try
+                    {
+                        File.SetUnixFileMode(tempPath, m);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
                 }
-                catch (IOException)
-                {
-                    // Filesystem without mode support — ignore, but never fail the write.
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
+
+                await tempStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
             }
 
             try
@@ -141,12 +174,22 @@ public sealed class ConfigStore
             catch (IOException moveFailure)
             {
                 // Cross-device rename (e.g. some single-file Docker bind mounts of a directory
-                // that does not survive rename) is not atomic. Fall back to an in-place write
-                // and say so loudly — silent unsafe fallback is not acceptable.
+                // that does not survive rename) is not atomic. Without an explicit opt-in the
+                // original file stays untouched and the error explains the migration; the
+                // opt-in restores the legacy in-place overwrite (documented trade-off).
+                if (!this.AllowInPlaceFallback)
+                    throw new IOException(
+                        "Atomic config replace failed and the in-place fallback is disabled " +
+                        "(AllowNonAtomicConfigWrites=false). The original config.json was NOT modified. " +
+                        "On Docker, mount the config DIRECTORY instead of the single file, or set " +
+                        "\"AllowNonAtomicConfigWrites\": true in config.json to restore the legacy " +
+                        "in-place overwrite (see README, 'Config write modes'). " +
+                        $"Underlying error: {moveFailure.Message}", moveFailure);
+
                 Console.WriteLine(
                     "[ConfigStore] WARNING: atomic config replace is not available on this filesystem " +
-                    $"({moveFailure.GetType().Name}); falling back to a non-atomic in-place write. " +
-                    "On Docker, bind-mount the config as a directory volume to keep atomic writes.");
+                    $"({moveFailure.GetType().Name}); AllowNonAtomicConfigWrites=true — falling back to a " +
+                    "non-atomic in-place write (a concurrent writer may lose its change).");
                 wroteInPlace = true;
                 await File.WriteAllTextAsync(fullPath, json, ct).ConfigureAwait(false);
             }
@@ -179,9 +222,14 @@ public sealed class ConfigStore
             try
             {
                 // FileShare.None => exclusive access; on unix .NET maps this to flock, which
-                // conflicts between separate opens even inside one process.
+                // conflicts between separate opens even inside one process. The open HANDLE
+                // is the lock and the OS releases it on any process end, so a crash can
+                // never block a later run. The .lock file itself intentionally persists: it
+                // is never deleted by us (deleting would race another process that just
+                // opened the same path) and is ignored by git/docker/release packaging.
+                // There is no stale-by-age detection on purpose: only an open handle locks.
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
-                    FileShare.None, bufferSize: 1, FileOptions.DeleteOnClose);
+                    FileShare.None, bufferSize: 1);
             }
             catch (IOException) when (TimeProvider.System.GetUtcNow() < deadline)
             {

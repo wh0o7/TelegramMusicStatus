@@ -26,7 +26,8 @@ public record MainConfig(
     BioTemplates? BioTemplates = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     RestoreBioSettings? RestoreBio = null,
-    int PublishDelaySeconds = 0
+    int PublishDelaySeconds = 0,
+    bool AllowNonAtomicConfigWrites = false
 );
 
 public record Telegram(
