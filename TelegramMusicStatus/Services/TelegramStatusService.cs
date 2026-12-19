@@ -88,7 +88,7 @@ public class TelegramStatusService : ITelegramStatusService
 
     /// <summary>Internal seam for tests: substitutes the Telegram bio boundary.</summary>
     internal TelegramStatusService(IConfig<MainConfig> config, AppState state, ConfigStore store,
-        IBotNotifier? botNotifier, ITelegramBioClient bioClient)
+        IBotNotifier? botNotifier, ITelegramBioClient? bioClient)
     {
         this._config = config;
         this._state = state;

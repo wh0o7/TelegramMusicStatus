@@ -259,7 +259,7 @@ internal sealed class ApplicationHost
 
         try
         {
-            var entries = this._config.Entries;
+            var entries = this._config!.Entries;
             var notes = new List<string> { "Config reloaded." };
             notes.Add("Generation bumped — publications from the previous config are discarded.");
             notes.AddRange(outcome.Warnings.Select(w => $"Warning: {w}"));

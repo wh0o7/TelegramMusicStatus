@@ -149,7 +149,7 @@ public sealed class ConfigStore
             await using (var tempStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
                          FileShare.None, bufferSize: 4096, FileOptions.Asynchronous))
             {
-                if (mode is { } m)
+                if (mode is { } m && !OperatingSystem.IsWindows())
                 {
                     try
                     {

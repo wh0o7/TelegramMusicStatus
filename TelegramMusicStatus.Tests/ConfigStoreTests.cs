@@ -229,8 +229,9 @@ public class ConfigStoreTests : IDisposable
 
         var mode = File.GetUnixFileMode(this._path);
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode); // no group/other bits
-        Assert.Equal(0, mode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
-                               UnixFileMode.OtherRead | UnixFileMode.OtherWrite));
+        var foreignBits = (int)(mode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                                       UnixFileMode.OtherRead | UnixFileMode.OtherWrite));
+        Assert.Equal(0, foreignBits);
     }
 
     [Fact]
