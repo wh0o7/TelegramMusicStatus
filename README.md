@@ -71,6 +71,7 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
     "NotifyOnStateChange": true
   },
   "PublishDelaySeconds": 0,
+  "AllowNonAtomicConfigWrites": false,
   "BioTemplates": {
     "Playing": "{source_icon} {artist} — {title} ({duration})",
     "Paused": "⏸ {artist} — {title}",
@@ -99,13 +100,15 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
 
 - `Bot` 🤖: optional control bot — see **Control Bot** below. The owner is the **explicit `OwnerUserId`** (your Telegram user id).
 
-- `PublishDelaySeconds` ⏱️: delay before a newly detected track is published (default `0` = immediately). The track must stay detected for the whole delay; a track change restarts the timer, a confirmed stop or `/pause` cancels it. Provider errors are **not** treated as a stop.
+- `PublishDelaySeconds` ⏱️: delay before a newly detected track is published (default `0` = immediately). The track must stay detected for the whole delay; a track change restarts the timer, a confirmed stop or `/pause` cancels it. Provider errors are **not** treated as a stop — but they do **re-confirm** the delay: after an outage the same track starts its window from scratch, so a stale track is never published just because time passed.
+
+- `AllowNonAtomicConfigWrites` 🔓: **default `false`**. When the atomic config replace (temp file + rename) fails — typical for single-file Docker bind mounts — the original `config.json` is left untouched and the error explains the migration. Set `true` only to restore the legacy in-place overwrite (a concurrent writer may then lose its change). The app never guesses this from the environment; you choose it explicitly.
 
 - `BioTemplates` 🎨: optional per-state bio templates (`Playing` / `Paused` / `Idle`) — see **Bio Templates** below. Omitted fields keep the legacy `{indicator} {artist} - {title}` format.
 
 - `RestoreBio` ♻️: optional restoration of your original bio (off by default) — see **RestoreBio** below.
 
-**Live vs restart-required settings.** `/reload` (or editing `config.json` and sending `/reload`) applies immediately: intervals, `IsDeployed`, `IsDefaultBioOnPause`, `PlayingIndicator`, `UserBio`, `Bot.OwnerUserId` / `NotifyOnStateChange`, `BioTemplates`, `RestoreBio`, `PublishDelaySeconds`. Changes that need an **app restart**: any provider credentials/tokens (`SpotifyApp`, `SpotifyAccount`, `LastFmApi`, `YandexMusicAccount`, `TelegramAccount`) and `Bot.Token`. If validation finds critical errors, `/reload` keeps the previous settings and reports the problems.
+**Live vs restart-required settings.** `/reload` (or editing `config.json` and sending `/reload`) applies immediately: intervals, `IsDeployed`, `IsDefaultBioOnPause`, `PlayingIndicator`, `UserBio`, `Bot.OwnerUserId` / `NotifyOnStateChange`, `BioTemplates`, `RestoreBio`, `PublishDelaySeconds`, `AllowNonAtomicConfigWrites`. Changes that need an **app restart**: any provider credentials/tokens (`SpotifyApp`, `SpotifyAccount`, `LastFmApi`, `YandexMusicAccount`, `TelegramAccount`) and `Bot.Token`. If validation finds critical errors, `/reload` keeps the previous settings and reports the problems.
 
 ## Control Bot (optional) 🤖
 
@@ -176,7 +179,7 @@ Optional, **off by default**. When enabled, the app captures your current bio on
 
 - **After `AfterIdleSeconds`** of no playback (default 300 s), **on `/pause`** (`OnPause`, default true) and **on clean shutdown** (`OnShutdown`, default true — a second Ctrl+C still force-quits).
 - **Strict guard:** the restore only happens while the live bio still equals the last value the app set. If you edited the bio yourself, the app leaves it alone (and stops trying until playback resumes).
-- Bounded attempts (3 per playing episode, retried on the next poll), `FLOOD_WAIT`-aware, and the shutdown restore has its own 5-second budget.
+- Bounded attempts (3 **real failed writes** per playing episode, retried on the next poll): a superseded attempt (a newer command won) or a rate-limited one (no request went out) does **not** consume the budget. `FLOOD_WAIT` never triggers per-tick requests, and the shutdown restore has its own 5-second budget.
 - State lives in a small **`bio-state.json`** next to the executable (`AccountId`, `OriginalBio`, `LastSet`, `LastPlayingAt` — no secrets, not committed, excluded from Docker images) and is bound to your Telegram account id: a state file from another account is ignored, never overwritten. Delete it to re-baseline.
 - After a crash, the next start restores the original automatically when the guard passes.
 
@@ -188,7 +191,9 @@ The app writes `config.json` atomically (temp file + rename) under a cross-proce
 docker run -v /path/to/config:/app/config ...   # config/config.json inside
 ```
 
-Single-file bind mounts (`-v .../config.json:/app/config.json`) cannot be replaced atomically by the kernel on some setups; the app detects that, logs a clear warning and falls back to an in-place write. Runtime files (`config.json`, `bio-state.json`, `*.lock`, `*.tmp`) are excluded from the image and from git.
+Single-file bind mounts (`-v .../config.json:/app/config.json`) cannot be replaced atomically by the kernel on some setups. The app does **not** guess your environment: with the default `AllowNonAtomicConfigWrites: false` it leaves the original file untouched and reports the error with migration instructions; set the flag to `true` to opt into the legacy in-place overwrite (documented trade-off: a concurrent writer may lose its change).
+
+Concurrent writers (threads and separate processes) are serialised by a persistent `<file>.lock` file: the lock lives in the open file handle, never in the file's existence, so a crash can never block a later run and the file is never deleted out from under another process (it is excluded from git/Docker images anyway). New state files are created with `0600` permissions on Linux. Runtime files (`config.json`, `bio-state.json`, `*.lock`, `*.tmp`) are excluded from the image and from git.
 
 ## Spotify Application Registration 🎶
 
