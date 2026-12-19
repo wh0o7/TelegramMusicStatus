@@ -130,7 +130,7 @@ public sealed class RestoreBioService
     public void NotePlaying()
     {
         this._state.LastPlayingTimestamp = this._state.Time.GetTimestamp();
-        this._lastPlayingAtUtc = this._state.Time.GetUtcNow();
+        this._lastPlayingAtUtc = this._state.Time.GetUtcNow().UtcDateTime;
         this._sawPlayingThisSession = true;
         this._restoreAttempts = 0;
         this._restoreBlocked = false;
@@ -142,7 +142,7 @@ public sealed class RestoreBioService
     {
         if (!this._wasPlaying) return;
         this._wasPlaying = false;
-        this._lastPlayingAtUtc = this._state.Time.GetUtcNow();
+        this._lastPlayingAtUtc = this._state.Time.GetUtcNow().UtcDateTime;
         if (!this.Enabled) return;
         await this.PersistStateAsync();
     }
@@ -160,14 +160,14 @@ public sealed class RestoreBioService
         // (a single profile read, not one per tick; a failed read gives up for the session).
         if (!this._hasOriginal && !this._captureGivenUp)
         {
-            var live = await this._telegram.GetUserBioAsync();
-            if (live is null)
+            var captured = await this._telegram.GetUserBioAsync();
+            if (captured is null)
             {
                 this._captureGivenUp = true;
                 return RestoreOutcome.Unavailable;
             }
 
-            await this.TryCaptureAsync(live);
+            await this.TryCaptureAsync(captured);
             if (!this._hasOriginal) return RestoreOutcome.NotDue;
         }
 
@@ -309,7 +309,7 @@ public sealed class RestoreBioService
             if (accountId != 0) doc["AccountId"] = accountId;
             if (hasOriginal) doc["OriginalBio"] = original ?? "";
             if (lastSet is not null) doc["LastSet"] = lastSet;
-            if (lastPlayingAt is not null) doc["LastPlayingAt"] = lastPlayingAt.Value.ToUnixTimeMilliseconds();
+            if (lastPlayingAt is not null) doc["LastPlayingAt"] = new DateTimeOffset(lastPlayingAt.Value).ToUnixTimeMilliseconds();
         });
     }
 

@@ -17,7 +17,7 @@ public interface IConfig<T>
 ///     <c>ConfigStore</c>; <see cref="Publish" /> is the single place where a validated
 ///     snapshot becomes visible to the running application (used by startup and /reload).
 /// </summary>
-public sealed class Config<T> : IConfig<T>
+public sealed class Config<T> : IConfig<T> where T : class
 {
     private T _entries;
 

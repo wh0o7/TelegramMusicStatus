@@ -95,13 +95,13 @@ public class SpotifyMusicService : ISpotifyMusicService
                 fullTrack.Name,
                 string.Join(", ", fullTrack.Artists.Select(a => a.Name)),
                 fullTrack.Album?.Name,
-                fullTrack.Duration > 0 ? TimeSpan.FromMilliseconds(fullTrack.Duration) : null,
+                fullTrack.DurationMs > 0 ? TimeSpan.FromMilliseconds(fullTrack.DurationMs) : null,
                 fullTrack.Id),
             FullEpisode fullEpisode => new TrackInfo(
                 fullEpisode.Name,
                 fullEpisode.Show.Name,
                 null,
-                fullEpisode.Duration > 0 ? TimeSpan.FromMilliseconds(fullEpisode.Duration) : null,
+                fullEpisode.DurationMs > 0 ? TimeSpan.FromMilliseconds(fullEpisode.DurationMs) : null,
                 fullEpisode.Id),
             _ => null
         };
