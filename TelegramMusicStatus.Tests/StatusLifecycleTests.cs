@@ -267,36 +267,36 @@ public class StatusLifecycleTests
     }
 
     [Fact]
-    public void BioPublisher_ChecksGenerationRightBeforeWrite()
+    public async Task BioPublisher_ChecksGenerationRightBeforeWrite()
     {
         var publisher = new BioPublisher(this._telegram, this._state);
         var captured = this._state.Generation;
 
         this._state.BumpGeneration(); // /pause, /reload, /setbio...
 
-        Assert.False(publisher.PublishAutoAsync("bio", captured).GetAwaiter().GetResult());
+        Assert.False(await publisher.PublishAutoAsync("bio", captured));
         Assert.Empty(this._telegram.Writes);
     }
 
     [Fact]
-    public void BioPublisher_ManualWriteBypassesPauseGate()
+    public async Task BioPublisher_ManualWriteBypassesPauseGate()
     {
         this._state.ManualPause = true;
         var publisher = new BioPublisher(this._telegram, this._state);
 
-        Assert.True(publisher.PublishManualAsync("manual").GetAwaiter().GetResult());
+        Assert.True(await publisher.PublishManualAsync("manual"));
         Assert.Equal(["manual"], this._telegram.Writes);
     }
 
     [Fact]
-    public void DebouncerClear_OnPause_DropsPendingPublication()
+    public async Task DebouncerClear_OnPause_DropsPendingPublication()
     {
         var config = TestConfig.Basic(""" "PublishDelaySeconds": 10 """);
         var source = new FakeMusicService();
         var tasks = this.CreateTasks(config, source);
 
         source.Enqueue(TrackStatus.Playing(Track(id: "A")));
-        Assert.True(tasks.UpdateStatusAsync().GetAwaiter().GetResult());
+        Assert.True(await tasks.UpdateStatusAsync());
         Assert.Empty(this._telegram.Writes); // pending
 
         // /pause semantics: pause flag + generation bump + pending cleared.
@@ -309,12 +309,12 @@ public class StatusLifecycleTests
         this._state.BumpGeneration();
         this._time.Advance(TimeSpan.FromSeconds(30)); // old window would have elapsed
         source.Enqueue(TrackStatus.Playing(Track(id: "A")));
-        Assert.True(tasks.UpdateStatusAsync().GetAwaiter().GetResult());
+        Assert.True(await tasks.UpdateStatusAsync());
         Assert.Empty(this._telegram.Writes); // not published: window restarted
 
         this._time.Advance(TimeSpan.FromSeconds(10));
         source.Enqueue(TrackStatus.Playing(Track(id: "A")));
-        Assert.True(tasks.UpdateStatusAsync().GetAwaiter().GetResult());
+        Assert.True(await tasks.UpdateStatusAsync());
         Assert.Single(this._telegram.Writes);
     }
 }

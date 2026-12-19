@@ -16,8 +16,9 @@
     </ItemGroup>
 
     <ItemGroup>
+        <!-- Only the main project: the shared ConfigStore is compiled into both apps,
+             so referencing both would make SharedConfig.ConfigStore ambiguous. -->
         <ProjectReference Include="..\TelegramMusicStatus\TelegramMusicStatus.csproj" />
-        <ProjectReference Include="..\SpotifyBearerTokenGetter\SpotifyBearerTokenGetter.csproj" />
     </ItemGroup>
 
 </Project>
