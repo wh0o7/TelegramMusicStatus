@@ -279,7 +279,11 @@ public class TelegramBioServiceTests : IDisposable
 
         var outcome = await restore.TryRestoreAsync(ignoreIdleWindow: true);
 
-        Assert.Equal(RestoreOutcome.UserModified, outcome);
+        // The /setbio during the read also moves last-set to the manual value, so the
+        // guard would pass — but the generation captured before the read is stale, the
+        // write is Superseded inside the decision point, and the episode survives
+        // without consuming an attempt (NotDue), with the manual bio untouched.
+        Assert.Equal(RestoreOutcome.NotDue, outcome);
         Assert.Equal("user manual bio", this._bio.Live); // the manual bio survived
         Assert.DoesNotContain("original bio", this._bio.Writes.Skip(1)); // no restore write
     }

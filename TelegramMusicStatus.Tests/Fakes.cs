@@ -26,7 +26,18 @@ internal sealed class FakeTelegramStatusService : ITelegramStatusService
         this.LiveBio = bio;
         var handlers = this.BioChanged;
         if (handlers is not null)
-            await handlers(bio);
+        {
+            try
+            {
+                await handlers(bio);
+            }
+            catch (Exception)
+            {
+                // Mirror the production service: a failing state-persist handler is
+                // contained and never fails the (already confirmed) write.
+            }
+        }
+
         return BioPublishResult.Updated;
     }
 

@@ -171,8 +171,10 @@ public sealed class ConfigStore
                 // Atomic replace on the same filesystem (covers normal files and most mounts).
                 File.Move(tempPath, fullPath, overwrite: true);
             }
-            catch (IOException moveFailure)
+            catch (Exception moveFailure) when (moveFailure is IOException or UnauthorizedAccessException)
             {
+                // Windows reports move-onto-a-directory as UnauthorizedAccessException;
+                // both mean "cannot atomically replace here" and follow the same policy.
                 // Cross-device rename (e.g. some single-file Docker bind mounts of a directory
                 // that does not survive rename) is not atomic. Without an explicit opt-in the
                 // original file stays untouched and the error explains the migration; the
