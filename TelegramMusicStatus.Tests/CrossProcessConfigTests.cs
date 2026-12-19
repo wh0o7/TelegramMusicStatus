@@ -56,7 +56,8 @@ public class CrossProcessConfigTests
         }
     }
 
-    private static Task<int> RunHelper(string dotnet, string helperDll, string configPath, string prefix, int count)
+    private static async Task<int> RunHelper(string dotnet, string helperDll, string configPath, string prefix,
+        int count)
     {
         var startInfo = new ProcessStartInfo(dotnet)
         {
@@ -66,12 +67,27 @@ public class CrossProcessConfigTests
             UseShellExecute = false
         };
         var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start helper.");
-        return process.WaitForExitAsync().ContinueWith(_ =>
+        var waitTask = process.WaitForExitAsync();
+        var finished = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(60)));
+        if (finished != waitTask)
         {
-            var exitCode = process.ExitCode;
+            // Defensive: never let a stuck helper hang the whole test run.
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception)
+            {
+                // Already gone.
+            }
+
             process.Dispose();
-            return exitCode;
-        });
+            return -1;
+        }
+
+        var exitCode = process.ExitCode;
+        process.Dispose();
+        return exitCode;
     }
 
     private static string? FindDotnet()

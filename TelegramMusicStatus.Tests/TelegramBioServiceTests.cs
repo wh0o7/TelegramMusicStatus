@@ -293,7 +293,8 @@ public class TelegramBioServiceTests : IDisposable
         Assert.Equal(BioPublishResult.Updated,
             await this._service.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Automatic));
 
-        // An automatic write occupies the slot; the pause-restore queues behind it.
+        // A write occupies the slot (manual — allowed while paused); the pause-restore
+        // queues behind it on the gate.
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         this._bio.OnSet = async _ =>
@@ -302,7 +303,7 @@ public class TelegramBioServiceTests : IDisposable
             await release.Task;
         };
         this._state.ManualPause = true;
-        var occupying = this._service.ChangeUserBioAsync("other track", BioUpdateKind.Automatic);
+        var occupying = this._service.ChangeUserBioAsync("other track", BioUpdateKind.Manual);
         await started.Task;
 
         var pauseRestore = restore.TryRestoreAsync(ignoreIdleWindow: true);

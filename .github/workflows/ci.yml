@@ -34,7 +34,7 @@ jobs:
         run: |
           set +e
           dotnet test TelegramMusicStatus.sln -c Release --no-build \
-            --verbosity normal \
+            --verbosity normal --blame-hang-timeout 180s \
             --logger "trx;LogFileName=results.trx" --results-directory TestResults
           STATUS=$?
           set -e
