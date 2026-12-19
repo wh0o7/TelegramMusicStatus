@@ -46,7 +46,7 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
     "Socks5": {
       "Host": "127.0.0.1",
       "Port": 1080,
-      "Username": null,
+      "User": null,
       "Password": null
     }
   },
@@ -64,6 +64,23 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
   },
   "YandexMusicAccount": {
     "Token": "YANDEX_TOKEN"
+  },
+  "Bot": {
+    "Token": "123456789:YOUR_BOT_TOKEN",
+    "OwnerUserId": 123456789,
+    "NotifyOnStateChange": true
+  },
+  "PublishDelaySeconds": 0,
+  "BioTemplates": {
+    "Playing": "{source_icon} {artist} — {title} ({duration})",
+    "Paused": "⏸ {artist} — {title}",
+    "Idle": "💤 {original_bio}"
+  },
+  "RestoreBio": {
+    "Enabled": false,
+    "AfterIdleSeconds": 300,
+    "OnPause": true,
+    "OnShutdown": true
   }
 }
 ```
@@ -79,6 +96,99 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
 - `UserBio` / `PlayingIndicator`: optional default bios and prefix for the track line.
 
 - `LastFmApi` / `YandexMusicAccount`: optional integrations.
+
+- `Bot` 🤖: optional control bot — see **Control Bot** below. The owner is the **explicit `OwnerUserId`** (your Telegram user id).
+
+- `PublishDelaySeconds` ⏱️: delay before a newly detected track is published (default `0` = immediately). The track must stay detected for the whole delay; a track change restarts the timer, a confirmed stop or `/pause` cancels it. Provider errors are **not** treated as a stop.
+
+- `BioTemplates` 🎨: optional per-state bio templates (`Playing` / `Paused` / `Idle`) — see **Bio Templates** below. Omitted fields keep the legacy `{indicator} {artist} - {title}` format.
+
+- `RestoreBio` ♻️: optional restoration of your original bio (off by default) — see **RestoreBio** below.
+
+**Live vs restart-required settings.** `/reload` (or editing `config.json` and sending `/reload`) applies immediately: intervals, `IsDeployed`, `IsDefaultBioOnPause`, `PlayingIndicator`, `UserBio`, `Bot.OwnerUserId` / `NotifyOnStateChange`, `BioTemplates`, `RestoreBio`, `PublishDelaySeconds`. Changes that need an **app restart**: any provider credentials/tokens (`SpotifyApp`, `SpotifyAccount`, `LastFmApi`, `YandexMusicAccount`, `TelegramAccount`) and `Bot.Token`. If validation finds critical errors, `/reload` keeps the previous settings and reports the problems.
+
+## Control Bot (optional) 🤖
+
+Control the app from Telegram with a **separate bot** (its own token, created via [@BotFather](https://t.me/BotFather)). The bot talks to Telegram over the Bot API and is fully independent of your user session, so it keeps answering even when the MTProto session has issues.
+
+Add to `config.json`:
+
+```json
+"Bot": {
+  "Token": "123456789:YOUR_BOT_TOKEN",
+  "OwnerUserId": 123456789,
+  "NotifyOnStateChange": true
+}
+```
+
+- Without `Token` the bot stays disabled (zero overhead).
+- **`OwnerUserId`** is your Telegram **user id** (get it from [@userinfobot](https://t.me/userinfobot) — digits only). Only this user, only in a **private chat**, can use management commands; notifications go to the same user.
+- **There is no auto-binding anymore.** If `OwnerUserId` is missing or invalid, management commands are disabled with a warning in the log while the rest of the app keeps working (tracking, notifications queueing, etc.).
+- Legacy `ChatId` (a private chat id from the old first-`/start` binding) still works as a fallback when `OwnerUserId` is absent; new setups should use `OwnerUserId`.
+- `NotifyOnStateChange` — notify the owner when playback starts or pauses.
+
+| Command | Action |
+| --- | --- |
+| `/status` | current state, track, polling interval, publish delay, RestoreBio/templates, Telegram auth |
+| `/pause` | stop bio updates, drop pending delayed publications; with `RestoreBio.OnPause` restores the original bio |
+| `/resume` | resume updates (a fresh generation — no stale publications from before the pause) |
+| `/setbio <text>` | set the bio manually (auto-updates pause until `/resume`; never overwritten by auto-updates) |
+| `/reload` | safe re-read of `config.json`: validate → apply live settings → report; on errors the old settings stay |
+| `/interval <seconds>` | set the polling interval 10–300 (saved to config) |
+| `/help` | command list |
+
+The bot also notifies the owner about Telegram `FLOOD_WAIT`.
+
+> **Note:** the bot uses the Bot API over direct HTTPS. `MTProxyUrl`/`Socks5` apply to your user session only.
+
+**Migration from the old owner binding:** configs with only `"ChatId": <id>` keep working (fallback). To switch, add `"OwnerUserId": <same id>` — it is your user id, which for private chats equals the chat id, so the value carries over. Remove `ChatId` whenever convenient; `/reload` picks the change up immediately.
+
+## Bio Templates 🎨
+
+`BioTemplates` customises the bio per playback state. Any omitted field falls back to the legacy format (`{indicator} {artist} - {title}`), so adding only `Playing` is fine. Substitution is single-pass: values are inserted literally and never re-interpreted (a track called `Song {artist}` stays intact). Unknown placeholders are left as-is and reported as a validation warning. Results are capped at 70 characters with a grapheme-safe `...` (never splits emoji or accents).
+
+| Variable | Meaning | Example |
+| --- | --- | --- |
+| `{artist}` | track artist | `Daft Punk` |
+| `{title}` | track title | `Get Lucky` |
+| `{album}` | album (when the provider supplies it) | `Random Access Memories` |
+| `{source}` | source label | `Spotify` |
+| `{source_icon}` | icon per source | `🎧` Spotify, `📻` Last.fm, `🎵` Yandex |
+| `{duration}` | track length `m:ss` / `h:mm:ss` | `4:05` |
+| `{original_bio}` | your captured original bio (empty until captured) | `Just me` |
+| `{indicator}` | `PlayingIndicator` value | `Now Playing:` |
+
+Examples:
+
+```json
+"BioTemplates": {
+  "Playing": "{source_icon} {artist} — {title} ({duration})",
+  "Paused": "⏸ {artist} — {title}",
+  "Idle": "💤 {original_bio}"
+}
+```
+
+Order of precedence when nothing is playing: **`Paused`** (while inside the idle window) → **`RestoreBio`** (after the window, when enabled) → **`Idle`** (after the window) → default behaviour (`IsDefaultBioOnPause` / `UserBio`).
+
+## RestoreBio ♻️
+
+Optional, **off by default**. When enabled, the app captures your current bio once at startup (before the first automatic publication) and later restores it instead of leaving a track status behind:
+
+- **After `AfterIdleSeconds`** of no playback (default 300 s), **on `/pause`** (`OnPause`, default true) and **on clean shutdown** (`OnShutdown`, default true — a second Ctrl+C still force-quits).
+- **Strict guard:** the restore only happens while the live bio still equals the last value the app set. If you edited the bio yourself, the app leaves it alone (and stops trying until playback resumes).
+- Bounded attempts (3 per playing episode, retried on the next poll), `FLOOD_WAIT`-aware, and the shutdown restore has its own 5-second budget.
+- State lives in a small **`bio-state.json`** next to the executable (`AccountId`, `OriginalBio`, `LastSet`, `LastPlayingAt` — no secrets, not committed, excluded from Docker images) and is bound to your Telegram account id: a state file from another account is ignored, never overwritten. Delete it to re-baseline.
+- After a crash, the next start restores the original automatically when the guard passes.
+
+## Docker & config files 🐳
+
+The app writes `config.json` atomically (temp file + rename) under a cross-process lock, so concurrent writes never truncate it. For that to work with Docker, **bind-mount a directory**, not a single file:
+
+```bash
+docker run -v /path/to/config:/app/config ...   # config/config.json inside
+```
+
+Single-file bind mounts (`-v .../config.json:/app/config.json`) cannot be replaced atomically by the kernel on some setups; the app detects that, logs a clear warning and falls back to an in-place write. Runtime files (`config.json`, `bio-state.json`, `*.lock`, `*.tmp`) are excluded from the image and from git.
 
 ## Spotify Application Registration 🎶
 
@@ -111,6 +221,7 @@ If you have any questions or want to provide feedback, you can reach out to me i
 ## Used Libraries 📚
 
 - [WTelegramClient](https://github.com/wiz0u/WTelegramClient) — Telegram MTProto client
+- [Telegram.Bot](https://github.com/TelegramBots/Telegram.Bot) — Bot API client for the optional control bot
 - [StarkSoftProxy](https://www.nuget.org/packages/StarkSoftProxy/) — SOCKS5 via `TcpHandler` when `Socks5` is set
 - [SpotifyAPI-NET](https://github.com/JohnnyCrazy/SpotifyAPI-NET) — Spotify Web API
 - [Yandex.Music.Api](https://github.com/K1llMan/Yandex.Music.Api) — Yandex Music API
