@@ -14,13 +14,23 @@ public interface ITelegramStatusService
     Task InitializeAsync();
 
     /// <summary>
-    ///     Writes the bio. Returns <c>true</c> when the value is confirmed live (including
-    ///     the deduplicated "already set" case), <c>false</c> on any failure. Successful
-    ///     writes raise <see cref="BioChanged" />.
+    ///     The single decision point for every bio write. Validates the request against the
+    ///     current pause/shutdown/generation state <b>after</b> acquiring the write slot, so a
+    ///     queued publication started under older conditions is discarded instead of published.
+    ///     Returns a typed outcome and never throws for Telegram errors.
     /// </summary>
-    Task<bool> ChangeUserBio(string? bio);
+    Task<BioPublishResult> ChangeUserBioAsync(string? bio, BioUpdateKind kind,
+        int? expectedGeneration = null, CancellationToken cancellationToken = default);
 
-    Task SetUserDefaultBio();
+    /// <summary>Picks a random bio from UserBio and writes it through the decision point.</summary>
+    Task<BioPublishResult> SetUserDefaultBioAsync(BioUpdateKind kind, int? expectedGeneration = null);
+
+    /// <summary>
+    ///     Waits (bounded) until no bio write is in flight, so /pause can let an already
+    ///     started write settle before the pause-restore. Returns <c>false</c> on timeout —
+    ///     the caller proceeds without the guarantee instead of blocking forever.
+    /// </summary>
+    Task<bool> DrainWritesAsync(TimeSpan timeout);
 
     /// <summary>Reads the live bio; null means "unknown" (callers must not assume empty.</summary>
     Task<string?> GetUserBioAsync();
@@ -29,8 +39,9 @@ public interface ITelegramStatusService
     long UserId { get; }
 
     /// <summary>
-    ///     Raised after every successfully applied bio write with the value that is now live;
-    ///     awaited by the writer so persisted state always matches reality.
+    ///     Raised after every confirmed (Updated) bio write with the value that is now live;
+    ///     awaited by the writer so persisted state always matches reality. Never raised for
+    ///     Unchanged, Superseded, RateLimited or Failed outcomes.
     /// </summary>
     event Func<string?, Task>? BioChanged;
 
@@ -44,6 +55,7 @@ public class TelegramStatusService : ITelegramStatusService
     private readonly AppState _state;
     private readonly ConfigStore _store;
     private readonly IBotNotifier? _botNotifier;
+    private readonly ITelegramBioClient _bioClient;
     private string? _currentBio;
     private readonly Timer _reloginTimer;
 
@@ -70,12 +82,20 @@ public class TelegramStatusService : ITelegramStatusService
 
     public TelegramStatusService(IConfig<MainConfig> config, AppState state, ConfigStore store,
         IBotNotifier? botNotifier = null)
+        : this(config, state, store, botNotifier, bioClient: null)
+    {
+    }
+
+    /// <summary>Internal seam for tests: substitutes the Telegram bio boundary.</summary>
+    internal TelegramStatusService(IConfig<MainConfig> config, AppState state, ConfigStore store,
+        IBotNotifier? botNotifier, ITelegramBioClient bioClient)
     {
         this._config = config;
         this._state = state;
         this._store = store ?? throw new ArgumentNullException(nameof(store));
         this._botNotifier = botNotifier;
         this._telegramClient = new Client(this.TelegramConfig);
+        this._bioClient = bioClient ?? new WTelegramBioClient(this._telegramClient);
         var account = this._config.Entries.TelegramAccount;
         if (!string.IsNullOrWhiteSpace(account.MTProxyUrl))
         {
@@ -249,14 +269,33 @@ public class TelegramStatusService : ITelegramStatusService
         return 60;
     }
 
-    public async Task<bool> ChangeUserBio(string? bio)
+    /// <summary>
+    ///     The single decision point for every bio write. The pause/shutdown/generation check
+    ///     runs <b>after</b> the write slot is acquired: a publication queued behind another
+    ///     write re-validates against the live state, so a /pause, /setbio, /reload or
+    ///     shutdown that happened while it waited discards it instead of publishing stale
+    ///     data. Manual and restore writes bypass the pause gate (cause-driven) but still
+    ///     honour the generation check. Never throws for Telegram errors.
+    /// </summary>
+    public async Task<BioPublishResult> ChangeUserBioAsync(string? bio, BioUpdateKind kind,
+        int? expectedGeneration = null, CancellationToken cancellationToken = default)
     {
         // One write at a time: manual /setbio, auto-updates, default bios and restores
         // take turns instead of interleaving Telegram profile updates.
-        await this._bioGate.WaitAsync().ConfigureAwait(false);
+        await this._bioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await this.ChangeUserBioCoreAsync(bio).ConfigureAwait(false);
+            var invalidated = this.ValidateStillCurrent(kind, expectedGeneration);
+            if (invalidated is not null) return invalidated.Value;
+
+            // FLOOD_WAIT pre-check: while blocked, never issue a network request at all —
+            // this is what keeps a per-tick publish loop from hammering Telegram.
+            lock (this._authStateLock)
+            {
+                if (DateTime.UtcNow < this._authBlockedUntil) return BioPublishResult.RateLimited;
+            }
+
+            return await this.ChangeUserBioCoreAsync(bio, kind, expectedGeneration).ConfigureAwait(false);
         }
         finally
         {
@@ -264,17 +303,45 @@ public class TelegramStatusService : ITelegramStatusService
         }
     }
 
-    private async Task<bool> ChangeUserBioCoreAsync(string? bio)
+    /// <summary>
+    ///     Authoritative validation, run inside the write slot (and again after a re-login):
+    ///     automatic writes require an unpaused, live app and a current generation; manual
+    ///     writes are only rejected at shutdown; restore writes are cause-driven and judged
+    ///     by the generation alone (the caller decides whether the cause is still active).
+    /// </summary>
+    private BioPublishResult? ValidateStillCurrent(BioUpdateKind kind, int? expectedGeneration)
     {
-        if (bio == this._currentBio) return true; // already live — treat as success
+        switch (kind)
+        {
+            case BioUpdateKind.Automatic:
+                if (this._state.ManualPause || this._state.IsShuttingDown)
+                    return BioPublishResult.Superseded;
+                break;
+            case BioUpdateKind.Manual:
+                if (this._state.IsShuttingDown)
+                    return BioPublishResult.Superseded;
+                break;
+            case BioUpdateKind.Restore:
+                // Pause/shutdown restores are legitimate at shutdown — only staleness matters.
+                break;
+        }
+
+        if (expectedGeneration is { } expected && expected != this._state.Generation)
+            return BioPublishResult.Superseded;
+
+        return null;
+    }
+
+    private async Task<BioPublishResult> ChangeUserBioCoreAsync(string? bio, BioUpdateKind kind,
+        int? expectedGeneration)
+    {
+        // Deduplicated "already set": no request, no event, reported truthfully as Unchanged.
+        if (bio == this._currentBio) return BioPublishResult.Unchanged;
 
         try
         {
-            await this._telegramClient.Account_UpdateProfile(about: bio);
-            this._currentBio = bio;
-            Utils.WriteLine("Bio changed to " + bio);
-            await this.RaiseBioChangedAsync(bio).ConfigureAwait(false);
-            return true;
+            await this._bioClient.SetBioAsync(bio).ConfigureAwait(false);
+            return await this.MarkUpdatedAsync(bio).ConfigureAwait(false);
         }
         catch (RpcException ex) when (ex.Code == 420)
         {
@@ -287,69 +354,122 @@ public class TelegramStatusService : ITelegramStatusService
             Utils.WriteLine($"FLOOD_WAIT when updating bio: Blocked for {waitSeconds} seconds. Bio update skipped.");
             await this.NotifyBotAsync(
                 $"🚫 Telegram FLOOD_WAIT: bio update skipped, blocked for {waitSeconds}s.");
-            return false;
+            return BioPublishResult.RateLimited;
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {
             Utils.WriteLine($"Session error when updating bio (code {ex.Code}): {ex.Message}. Attempting to re-authenticate...");
-            var authenticated = await this.EnsureAuthenticated(reloginOnFailedResume: true);
+            var authenticated = await this.EnsureAuthenticated(reloginOnFailedResume: true).ConfigureAwait(false);
             if (authenticated)
             {
+                // The re-login can take a while: re-validate against the live state, the
+                // same way we do after waiting on the write slot.
+                var invalidated = this.ValidateStillCurrent(kind, expectedGeneration);
+                if (invalidated is not null) return invalidated.Value;
+
                 try
                 {
-                    await this._telegramClient.Account_UpdateProfile(about: bio);
-                    this._currentBio = bio;
-                    Utils.WriteLine("Bio changed to " + bio + " (after re-authentication)");
-                    await this.RaiseBioChangedAsync(bio).ConfigureAwait(false);
-                    return true;
+                    await this._bioClient.SetBioAsync(bio).ConfigureAwait(false);
+                    return await this.MarkUpdatedAsync(bio, " (after re-authentication)")
+                        .ConfigureAwait(false);
+                }
+                catch (RpcException retryEx) when (retryEx.Code == 420)
+                {
+                    var retryWait = this.ExtractWaitTime(retryEx);
+                    lock (this._authStateLock)
+                    {
+                        this._authBlockedUntil = DateTime.UtcNow.AddSeconds(retryWait);
+                    }
+
+                    return BioPublishResult.RateLimited;
                 }
                 catch (Exception retryEx)
                 {
                     Utils.WriteLine($"Failed to update bio after re-authentication: {retryEx.Message}");
-                    return false;
+                    return BioPublishResult.Failed;
                 }
             }
 
             Utils.WriteLine("Could not re-authenticate. Bio update skipped.");
-            return false;
+            return BioPublishResult.Failed;
+        }
+        catch (OperationCanceledException)
+        {
+            throw; // standard cancellation, never masked as a Telegram failure
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Error updating bio: {ex.Message}. Bio update skipped.");
-            return false;
+            return BioPublishResult.Failed;
         }
     }
 
-    private async Task RaiseBioChangedAsync(string? bio)
+    /// <summary>Records a confirmed write and raises <see cref="BioChanged" />.</summary>
+    private async Task<BioPublishResult> MarkUpdatedAsync(string? bio, string logSuffix = "")
     {
+        this._currentBio = bio;
+        Utils.WriteLine("Bio changed to " + bio + logSuffix);
         var handlers = this.BioChanged;
-        if (handlers is null) return;
+        if (handlers is not null)
+        {
+            try
+            {
+                await handlers(bio).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Utils.WriteLine($"BioChanged handler failed: {ex.Message}");
+            }
+        }
+
+        return BioPublishResult.Updated;
+    }
+
+    /// <summary>
+    ///     Waits (bounded) until no bio write is in flight so /pause can let an already
+    ///     started write settle before confirming. Returns <c>false</c> on timeout.
+    /// </summary>
+    public async Task<bool> DrainWritesAsync(TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
         try
         {
-            await handlers(bio).ConfigureAwait(false);
+            await this._bioGate.WaitAsync(cts.Token).ConfigureAwait(false);
+            this._bioGate.Release();
+            return true;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            Utils.WriteLine($"BioChanged handler failed: {ex.Message}");
+            return false; // an in-flight write outlasted the budget — caller proceeds
         }
     }
 
     public Task<string?> GetUserBioAsync() => this.GetCurrentBio();
 
-    public async Task SetUserDefaultBio()
+    public async Task<BioPublishResult> SetUserDefaultBioAsync(BioUpdateKind kind,
+        int? expectedGeneration = null)
     {
         var defaultBios = this.UserBioList;
         switch (defaultBios.Count)
         {
             case 0:
                 Utils.WriteLine("Bio didn't change to default. No default bio.");
-                return;
+                return BioPublishResult.Unchanged;
             case 1:
-                await this.ChangeUserBio(defaultBios[0]);
-                break;
+                return await this.ChangeUserBioAsync(defaultBios[0], kind, expectedGeneration)
+                    .ConfigureAwait(false);
             default:
-                await this.ChangeUserBio(this.GetRandomBio(defaultBios) ?? string.Empty);
-                break;
+                return await this.ChangeUserBioAsync(this.GetRandomBio(defaultBios) ?? string.Empty, kind,
+                    expectedGeneration).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Used by tests: blocks the write path for a duration without any network.</summary>
+    internal void SuspendWritesFor(TimeSpan duration)
+    {
+        lock (this._authStateLock)
+        {
+            this._authBlockedUntil = DateTime.UtcNow + duration;
         }
     }
 
@@ -378,7 +498,7 @@ public class TelegramStatusService : ITelegramStatusService
             if (string.IsNullOrEmpty(status.Trim()) ||
                 Utils.IsValidTrackInfoFormat(status, this._config.Entries.PlayingIndicator))
             {
-                await this.SetUserDefaultBio();
+                await this.SetUserDefaultBioAsync(BioUpdateKind.Manual);
                 return;
             }
 
@@ -397,14 +517,9 @@ public class TelegramStatusService : ITelegramStatusService
     {
         try
         {
-            if (this._telegramClient.UserId == 0 || this._telegramClient.User?.access_hash == null)
-            {
-                Utils.WriteLine("Cannot get current bio: User not authenticated");
-                return null;
-            }
-
-            var result = await this._telegramClient.Users_GetFullUser(new InputUser(this._telegramClient.UserId, this._telegramClient.User.access_hash));
-            return result.full_user.about;
+            // Auth guard lives inside the production adapter (throws when unauthenticated);
+            // test doubles serve their own live value without any session.
+            return await this._bioClient.GetBioAsync();
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {

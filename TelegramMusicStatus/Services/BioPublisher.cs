@@ -1,43 +1,37 @@
 namespace TelegramMusicStatus.Services;
 
 /// <summary>
-///     The single gate in front of every automatic bio publication. It enforces the race
-///     rules in one place: no writes while shutting down, no writes during a manual pause,
-///     and a generation check right before the Telegram call so work started under an older
-///     configuration or pause state is discarded instead of published. Manual/command-driven
-///     writes (setbio, pause-restore, shutdown-restore) go through
-///     <see cref="PublishManualAsync" />, which bypasses the pause and shutdown gates.
+///     Convenience front-end over the single write decision point
+///     (<c>TelegramStatusService.ChangeUserBioAsync</c>), where all pause/shutdown/generation
+///     validation now lives. This class only maps "automatic" vs "manual" intent to the
+///     right <see cref="BioUpdateKind" /> — it deliberately contains no checks of its own,
+///     so there is exactly one place that decides whether a bio write may proceed.
 /// </summary>
 public sealed class BioPublisher
 {
     private readonly ITelegramStatusService _telegram;
-    private readonly AppState _state;
 
-    public BioPublisher(ITelegramStatusService telegram, AppState state)
+    public BioPublisher(ITelegramStatusService telegram)
     {
         this._telegram = telegram;
-        this._state = state;
     }
 
     /// <summary>
-    ///     Publishes an automatically produced bio if the captured <paramref name="expectedGeneration" />
-    ///     is still current and no pause/shutdown happened meanwhile. Returns whether the
-    ///     value is confirmed live.
+    ///     Publishes an automatically produced bio with the generation captured when the
+    ///     producing decision was made. Stale generations and pause/shutdown states return
+    ///     <see cref="BioPublishResult.Superseded" /> without touching Telegram.
     /// </summary>
-    public async Task<bool> PublishAutoAsync(string? bio, int expectedGeneration)
+    public Task<BioPublishResult> PublishAutoAsync(string? bio, int expectedGeneration)
     {
-        if (this._state.IsShuttingDown || this._state.ManualPause) return false;
-        if (expectedGeneration != this._state.Generation) return false; // stale — discard
-        return await this._telegram.ChangeUserBio(bio).ConfigureAwait(false);
+        return this._telegram.ChangeUserBioAsync(bio, BioUpdateKind.Automatic, expectedGeneration);
     }
 
     /// <summary>
-    ///     Publishes a command- or shutdown-driven bio (manual /setbio, pause/shutdown
-    ///     restore). Bypasses the pause and generation gates by design; the shutdown flag is
-    ///     also bypassed because shutdown restore runs after it is set.
+    ///     Publishes a command-driven bio (/setbio): allowed while paused (the caller pauses
+    ///     first), rejected only at shutdown, no generation attached.
     /// </summary>
-    public Task<bool> PublishManualAsync(string? bio)
+    public Task<BioPublishResult> PublishManualAsync(string? bio)
     {
-        return this._telegram.ChangeUserBio(bio);
+        return this._telegram.ChangeUserBioAsync(bio, BioUpdateKind.Manual);
     }
 }
