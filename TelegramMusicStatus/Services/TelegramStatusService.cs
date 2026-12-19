@@ -50,12 +50,23 @@ public interface ITelegramStatusService
 
 public class TelegramStatusService : ITelegramStatusService
 {
-    private readonly Client _telegramClient;
+    private Client? _telegramClient;
+
+    /// <summary>
+    ///     The live WTelegram client. Created lazily in <see cref="InitializeAsync" /> —
+    ///     constructing it eagerly would touch the on-disk session file from every
+    ///     construction site (unit tests construct the service without any network).
+    /// </summary>
+    private Client Telegram =>
+        this._telegramClient ?? throw new InvalidOperationException("Telegram client is not initialized yet.");
     private readonly IConfig<MainConfig> _config;
     private readonly AppState _state;
     private readonly ConfigStore _store;
     private readonly IBotNotifier? _botNotifier;
-    private readonly ITelegramBioClient _bioClient;
+    private ITelegramBioClient? _bioClient;
+
+    /// <summary>The bio boundary: the injected test fake, or the adapter over <see cref="Telegram" />.</summary>
+    private ITelegramBioClient Bio => this._bioClient ??= new WTelegramBioClient(this.Telegram);
     private string? _currentBio;
     private readonly Timer _reloginTimer;
 
@@ -71,7 +82,7 @@ public class TelegramStatusService : ITelegramStatusService
 
     public event Func<string?, Task>? BioChanged;
 
-    public long UserId => this._telegramClient.UserId;
+    public long UserId => this._telegramClient?.UserId ?? 0;
 
     /// <summary>
     ///     Late-bound hook (wired by the host to <see cref="RestoreBioService" />): receives
@@ -94,20 +105,7 @@ public class TelegramStatusService : ITelegramStatusService
         this._state = state;
         this._store = store ?? throw new ArgumentNullException(nameof(store));
         this._botNotifier = botNotifier;
-        this._telegramClient = new Client(this.TelegramConfig);
-        this._bioClient = bioClient ?? new WTelegramBioClient(this._telegramClient);
-        var account = this._config.Entries.TelegramAccount;
-        if (!string.IsNullOrWhiteSpace(account.MTProxyUrl))
-        {
-            this._telegramClient.MTProxyUrl = account.MTProxyUrl.Trim();
-            Utils.WriteLine("Telegram will use MTProxy (WTelegramClient MTProxyUrl).");
-        }
-        else
-        {
-            WTelegramSocks5.ApplyIfConfigured(this._telegramClient, account.Socks5);
-            if (account.Socks5 is not null)
-                Utils.WriteLine($"Telegram MTProto will use SOCKS5 {account.Socks5.Host}:{account.Socks5.Port}");
-        }
+        this._bioClient = bioClient; // null → the production adapter is built with the client
 
         this._reloginTimer = new Timer(TimeSpan.FromHours(4).TotalMilliseconds);
         this._reloginTimer.Elapsed += (_, _) => _ = this.RunReloginCheckAsync();
@@ -122,9 +120,36 @@ public class TelegramStatusService : ITelegramStatusService
 
     public async Task InitializeAsync()
     {
+        this.InitializeTelegramClient();
         await this.EnsureAuthenticated();
         await this.SaveCurrentBioToConfig();
         this._reloginTimer.Start();
+    }
+
+    /// <summary>
+    ///     Creates the WTelegram client on first use (proxy settings included). Kept out of
+    ///     the constructor so that construction alone never touches the session file or the
+    ///     network — unit tests build the service and drive it through the bio boundary only.
+    /// </summary>
+    private void InitializeTelegramClient()
+    {
+        if (this._telegramClient is not null) return;
+
+        var client = new Client(this.TelegramConfig);
+        var account = this._config.Entries.TelegramAccount;
+        if (!string.IsNullOrWhiteSpace(account.MTProxyUrl))
+        {
+            client.MTProxyUrl = account.MTProxyUrl.Trim();
+            Utils.WriteLine("Telegram will use MTProxy (WTelegramClient MTProxyUrl).");
+        }
+        else
+        {
+            WTelegramSocks5.ApplyIfConfigured(client, account.Socks5);
+            if (account.Socks5 is not null)
+                Utils.WriteLine($"Telegram MTProto will use SOCKS5 {account.Socks5.Host}:{account.Socks5.Port}");
+        }
+
+        this._telegramClient = client;
     }
 
     private async Task RunReloginCheckAsync()
@@ -175,7 +200,7 @@ public class TelegramStatusService : ITelegramStatusService
             {
                 try
                 {
-                    await this._telegramClient.LoginUserIfNeeded(null, useRelogin);
+                    await this.Telegram.LoginUserIfNeeded(null, useRelogin);
                     lock (this._authStateLock)
                     {
                         this._authRetryDelayMinutes = 5;
@@ -340,7 +365,7 @@ public class TelegramStatusService : ITelegramStatusService
 
         try
         {
-            await this._bioClient.SetBioAsync(bio).ConfigureAwait(false);
+            await this.Bio.SetBioAsync(bio).ConfigureAwait(false);
             return await this.MarkUpdatedAsync(bio).ConfigureAwait(false);
         }
         catch (RpcException ex) when (ex.Code == 420)
@@ -369,7 +394,7 @@ public class TelegramStatusService : ITelegramStatusService
 
                 try
                 {
-                    await this._bioClient.SetBioAsync(bio).ConfigureAwait(false);
+                    await this.Bio.SetBioAsync(bio).ConfigureAwait(false);
                     return await this.MarkUpdatedAsync(bio, " (after re-authentication)")
                         .ConfigureAwait(false);
                 }
@@ -519,7 +544,7 @@ public class TelegramStatusService : ITelegramStatusService
         {
             // Auth guard lives inside the production adapter (throws when unauthenticated);
             // test doubles serve their own live value without any session.
-            return await this._bioClient.GetBioAsync();
+            return await this.Bio.GetBioAsync();
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {
@@ -538,7 +563,7 @@ public class TelegramStatusService : ITelegramStatusService
     {
         this._reloginTimer.Stop();
         this._reloginTimer.Dispose();
-        this._telegramClient.Dispose();
+        this._telegramClient?.Dispose();
         return Task.CompletedTask;
     }
 
