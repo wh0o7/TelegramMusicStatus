@@ -1,10 +1,13 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace TelegramMusicStatus.Config;
 
 public interface IConfig<out T>
 {
     T Entries { get; }
+
+    /// <summary>Re-reads the config file from disk, replacing <see cref="Entries" />.</summary>
+    void Reload();
 }
 
 public class Config<T> : IConfig<T>
@@ -24,14 +27,10 @@ public class Config<T> : IConfig<T>
         return data;
     }
 
-    public static async Task SaveConfig(T data)
-    {
-        var jsonData = JsonSerializer.Serialize(data, new JsonSerializerOptions
-        {
-            WriteIndented = true
-        });
-        await File.WriteAllTextAsync(FilePath, jsonData);
-    }
+    public T Entries { get; private set; } = ReadConfig();
 
-    public T Entries { get; } = ReadConfig();
+    public void Reload()
+    {
+        Entries = ReadConfig();
+    }
 }

@@ -80,6 +80,39 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
 
 - `LastFmApi` / `YandexMusicAccount`: optional integrations.
 
+- `Bot` 🤖: optional control bot — see **Control Bot** below.
+
+## Control Bot (optional) 🤖
+
+Control the app from Telegram with a **separate bot** (its own token, created via [@BotFather](https://t.me/BotFather)). The bot talks to Telegram over the Bot API and is fully independent of your user session, so it keeps answering even when the MTProto session has issues.
+
+Add to `config.json`:
+
+```json
+"Bot": {
+  "Token": "123456789:YOUR_BOT_TOKEN",
+  "ChatId": null,
+  "NotifyOnStateChange": true
+}
+```
+
+- Without `Token` the bot stays disabled (zero overhead).
+- `ChatId: null` — the first `/start` sent to the bot in a private chat binds your chat as the owner (saved to `config.json`); only the owner is served. You can also set `ChatId` manually.
+- `NotifyOnStateChange` — notify the owner when playback starts or pauses.
+
+| Command | Action |
+| --- | --- |
+| `/status` | current state, track, polling interval, Telegram auth |
+| `/pause` / `/resume` | stop / resume bio updates |
+| `/setbio <text>` | set the bio manually (auto-updates pause until `/resume`) |
+| `/reload` | re-read `config.json` (intervals, indicator, owner, ...) |
+| `/interval <seconds>` | set the polling interval 10–300 (saved to config) |
+| `/help` | command list |
+
+The bot also notifies the owner about Telegram `FLOOD_WAIT`.
+
+> **Note:** the bot uses the Bot API over direct HTTPS. `MTProxyUrl`/`Socks5` apply to your user session only.
+
 ## Spotify Application Registration 🎶
 
 To blend in with Spotify, create an app on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard/applications). Get your Client ID and Client Secret for `SpotifyApp` setup.
@@ -111,6 +144,7 @@ If you have any questions or want to provide feedback, you can reach out to me i
 ## Used Libraries 📚
 
 - [WTelegramClient](https://github.com/wiz0u/WTelegramClient) — Telegram MTProto client
+- [Telegram.Bot](https://github.com/TelegramBots/Telegram.Bot) — Bot API client for the optional control bot
 - [StarkSoftProxy](https://www.nuget.org/packages/StarkSoftProxy/) — SOCKS5 via `TcpHandler` when `Socks5` is set
 - [SpotifyAPI-NET](https://github.com/JohnnyCrazy/SpotifyAPI-NET) — Spotify Web API
 - [Yandex.Music.Api](https://github.com/K1llMan/Yandex.Music.Api) — Yandex Music API

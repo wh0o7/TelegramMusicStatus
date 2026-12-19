@@ -2,6 +2,7 @@ bin/
 obj/
 /packages/
 TestResults/
+telegram-status.log*
 riderModule.iml
 /_ReSharper.Caches/
 .idea/

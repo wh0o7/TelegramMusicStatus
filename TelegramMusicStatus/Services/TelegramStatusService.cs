@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Net;
 using TL;
@@ -18,9 +19,9 @@ public class TelegramStatusService : ITelegramStatusService
 {
     private readonly Client _telegramClient;
     private readonly IConfig<MainConfig> _config;
-    private readonly List<string> _userDefaultBioList;
+    private readonly AppState _state;
+    private readonly IBotNotifier? _botNotifier;
     private string? _currentBio;
-    private readonly string? _playingIndicator;
     private readonly Timer _reloginTimer;
 
     private readonly SemaphoreSlim _authSemaphore = new(1, 1);
@@ -29,11 +30,11 @@ public class TelegramStatusService : ITelegramStatusService
     private DateTime _authBlockedUntil = DateTime.MinValue;
     private int _authRetryDelayMinutes = 5;
 
-    public TelegramStatusService(IConfig<MainConfig> config)
+    public TelegramStatusService(IConfig<MainConfig> config, AppState state, IBotNotifier? botNotifier = null)
     {
         this._config = config;
-        this._playingIndicator = config.Entries.PlayingIndicator;
-        this._userDefaultBioList = this._config.Entries.UserBio?.Where(bio => !string.IsNullOrEmpty(bio)).OfType<string>().ToList() ?? [];
+        this._state = state;
+        this._botNotifier = botNotifier;
         this._telegramClient = new Client(this.TelegramConfig);
         var account = this._config.Entries.TelegramAccount;
         if (!string.IsNullOrWhiteSpace(account.MTProxyUrl))
@@ -51,6 +52,13 @@ public class TelegramStatusService : ITelegramStatusService
         this._reloginTimer = new Timer(TimeSpan.FromHours(4).TotalMilliseconds);
         this._reloginTimer.Elapsed += (_, _) => _ = this.RunReloginCheckAsync();
     }
+
+    /// <summary>
+    ///     Default bios are read from the live config on every use so that
+    ///     /reload and config edits are picked up without a restart.
+    /// </summary>
+    private List<string> UserBioList =>
+        this._config.Entries.UserBio?.Where(bio => !string.IsNullOrEmpty(bio)).OfType<string>().ToList() ?? [];
 
     public async Task InitializeAsync()
     {
@@ -86,6 +94,7 @@ public class TelegramStatusService : ITelegramStatusService
                 if (DateTime.UtcNow < this._authBlockedUntil)
                 {
                     var remaining = this._authBlockedUntil - DateTime.UtcNow;
+                    this._state.AuthState = $"blocked ~{Math.Ceiling(remaining.TotalMinutes)} min";
                     Utils.WriteLine(
                         $"Auth blocked until {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC (remaining: {remaining.TotalMinutes:F1} minutes)");
                     return false;
@@ -113,6 +122,7 @@ public class TelegramStatusService : ITelegramStatusService
                         this._lastAuthAttempt = DateTime.UtcNow;
                     }
 
+                    this._state.AuthState = "ok";
                     Utils.WriteLine("Successfully authenticated with Telegram");
                     return true;
                 }
@@ -125,8 +135,11 @@ public class TelegramStatusService : ITelegramStatusService
                         this._lastAuthAttempt = DateTime.UtcNow;
                     }
 
+                    this._state.AuthState = $"FLOOD_WAIT {waitSeconds}s";
                     Utils.WriteLine(
                         $"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
+                    await this.NotifyBotAsync(
+                        $"🚫 Telegram FLOOD_WAIT: blocked for {waitSeconds}s, will retry automatically.");
                     return false;
                 }
                 catch (RpcException ex) when (ex.Code == 401 && !useRelogin && this.IsSessionError(ex))
@@ -138,6 +151,7 @@ public class TelegramStatusService : ITelegramStatusService
                 }
                 catch (RpcException ex)
                 {
+                    this._state.AuthState = $"error (code {ex.Code})";
                     lock (this._authStateLock)
                     {
                         this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
@@ -149,6 +163,7 @@ public class TelegramStatusService : ITelegramStatusService
                 }
                 catch (Exception ex)
                 {
+                    this._state.AuthState = "error";
                     lock (this._authStateLock)
                     {
                         this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
@@ -171,6 +186,19 @@ public class TelegramStatusService : ITelegramStatusService
         return ex.Message.Contains("AUTH_KEY_UNREGISTERED") ||
                ex.Message.Contains("SESSION_EXPIRED") ||
                ex.Message.Contains("AUTH_KEY_INVALID");
+    }
+
+    private async Task NotifyBotAsync(string message)
+    {
+        if (this._botNotifier is null) return;
+        try
+        {
+            await this._botNotifier.NotifyAsync(message);
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"Bot notification failed: {ex.Message}");
+        }
     }
 
     private int ExtractWaitTime(RpcException ex)
@@ -200,6 +228,8 @@ public class TelegramStatusService : ITelegramStatusService
             }
 
             Utils.WriteLine($"FLOOD_WAIT when updating bio: Blocked for {waitSeconds} seconds. Bio update skipped.");
+            await this.NotifyBotAsync(
+                $"🚫 Telegram FLOOD_WAIT: bio update skipped, blocked for {waitSeconds}s.");
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {
@@ -231,16 +261,17 @@ public class TelegramStatusService : ITelegramStatusService
 
     public async Task SetUserDefaultBio()
     {
-        switch (this._userDefaultBioList.Count)
+        var defaultBios = this.UserBioList;
+        switch (defaultBios.Count)
         {
             case 0:
                 Utils.WriteLine("Bio didn't change to default. No default bio.");
                 return;
             case 1:
-                await this.ChangeUserBio(this._userDefaultBioList[0]);
+                await this.ChangeUserBio(defaultBios[0]);
                 break;
             default:
-                await this.ChangeUserBio(this.GetRandomBio() ?? string.Empty);
+                await this.ChangeUserBio(this.GetRandomBio(defaultBios) ?? string.Empty);
                 break;
         }
     }
@@ -250,16 +281,18 @@ public class TelegramStatusService : ITelegramStatusService
         try
         {
             var status = await this.GetCurrentBio();
-            if (status is null || this._userDefaultBioList.Any(s => s == status)) return;
+            if (status is null || this.UserBioList.Any(s => s == status)) return;
             this._currentBio = status;
-            if (string.IsNullOrEmpty(status.Trim()) || Utils.IsValidTrackInfoFormat(status, this._playingIndicator))
+            if (string.IsNullOrEmpty(status.Trim()) ||
+                Utils.IsValidTrackInfoFormat(status, this._config.Entries.PlayingIndicator))
             {
                 await this.SetUserDefaultBio();
                 return;
             }
 
-            this._userDefaultBioList.Add(status);
-            await Config<MainConfig>.SaveConfig(this._config.Entries with { UserBio = this._userDefaultBioList.ToArray() });
+            var updatedBios = this.UserBioList.Append(status).ToArray();
+            ConfigPatcher.SetTopLevel("UserBio", new JsonArray(updatedBios.Select(b => (JsonNode?)b).ToArray()));
+            Utils.WriteLine($"Current bio saved to config.json UserBio ({updatedBios.Length} entries).");
         }
         catch (Exception ex)
         {
@@ -321,9 +354,9 @@ public class TelegramStatusService : ITelegramStatusService
         }
     }
 
-    private string? GetRandomBio()
+    private string? GetRandomBio(IReadOnlyList<string> candidates)
     {
-        var filteredList = this._userDefaultBioList.Where(bio => bio != this._currentBio).ToArray();
+        var filteredList = candidates.Where(bio => bio != this._currentBio).ToArray();
         switch (filteredList.Length)
         {
             case 0:

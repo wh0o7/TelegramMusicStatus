@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Services;
@@ -8,15 +9,18 @@ internal sealed class ApplicationHost
 {
     private readonly CancellationTokenSource _cts = new();
     private IConfig<MainConfig>? _config;
+    private AppState _state = null!;
     private ITelegramStatusService? _telegramService;
     private ISpotifyMusicService? _spotifyService;
     private ILastFmService? _lastFmService;
     private IYandexMusicService? _yandexMusicService;
     private ITasksService? _musicService;
+    private TelegramBotService? _bot;
     private int _interval;
     private int _waitInterval;
     private bool _isWaitMode;
     private bool _initialized;
+    private bool? _lastNotifyPlaying;
 
     internal async Task RunAsync()
     {
@@ -24,10 +28,28 @@ internal sealed class ApplicationHost
         {
             var configInstance = new Config<MainConfig>();
             this._config = configInstance;
+            var entries = configInstance.Entries;
+
+            if (entries.TelegramAccount is null)
+                throw new InvalidOperationException(
+                    "TelegramAccount section is missing in config.json (ApiId, ApiHash, PhoneNumber are required).");
+            if (entries.Settings is null)
+                throw new InvalidOperationException("Settings section is missing in config.json.");
+
+            var appState = new AppState();
+            this._state = appState;
+
             var serviceCollection = new ServiceCollection()
+                .AddSingleton(appState)
                 .AddSingleton<IConfig<MainConfig>>(configInstance)
                 .AddSingleton<ITelegramStatusService, TelegramStatusService>();
-            this.AddMusicServiceRegistrations(serviceCollection, configInstance.Entries);
+            this.AddMusicServiceRegistrations(serviceCollection, entries);
+            if (!string.IsNullOrWhiteSpace(entries.Bot?.Token))
+            {
+                serviceCollection.AddSingleton<TelegramBotService>();
+                serviceCollection.AddSingleton<IBotNotifier>(sp => sp.GetRequiredService<TelegramBotService>());
+            }
+
             var serviceProvider = serviceCollection.BuildServiceProvider(true);
 
             this._telegramService = serviceProvider.GetRequiredService<ITelegramStatusService>();
@@ -36,21 +58,26 @@ internal sealed class ApplicationHost
             this._spotifyService = serviceProvider.GetService<ISpotifyMusicService>();
             this._lastFmService = serviceProvider.GetService<ILastFmService>();
             this._yandexMusicService = serviceProvider.GetService<IYandexMusicService>();
-
             this._musicService = serviceProvider.GetService<ITasksService>();
-            this._interval = this._config.Entries.Settings.Interval is >= 10 and <= 300
-                ? this._config.Entries.Settings.Interval * 1000
-                : 30000;
-            this._waitInterval = this._config.Entries.Settings.WaitInterval is >= 20 and <= 600
-                ? this._config.Entries.Settings.WaitInterval * 1000
-                : this._interval * 2;
+
+            this.ApplyIntervalSettings();
+
+            this._bot = serviceProvider.GetService<TelegramBotService>();
+            if (this._bot is not null)
+            {
+                this._bot.Bind(this);
+                await this._bot.StartAsync();
+            }
 
             while (!this._cts.IsCancellationRequested)
             {
                 await this.OnTickAsync();
                 if (this._cts.IsCancellationRequested) break;
 
-                var delay = this._isWaitMode ? this._waitInterval : this._interval;
+                var delay = this._state.ManualPause
+                    ? this._interval
+                    : this._isWaitMode ? this._waitInterval : this._interval;
+                this._state.NextCheckAt = DateTime.Now.AddMilliseconds(delay);
                 try
                 {
                     await Task.Delay(delay, this._cts.Token);
@@ -86,20 +113,119 @@ internal sealed class ApplicationHost
 
         if (e is not null) e.Cancel = true;
         Utils.WriteLine("Shutdown requested. Press Ctrl+C again to force quit.");
+        this.RequestShutdown();
+    }
+
+    // — Control surface used by the bot —
+
+    internal void SetManualPause(bool paused)
+    {
+        this._state.ManualPause = paused;
+        Utils.WriteLine(paused ? "Tracking paused (via bot)." : "Tracking resumed (via bot).");
+    }
+
+    internal async Task SetBioFromBotAsync(string bio)
+    {
+        // Pause first so the next tick cannot overwrite the manual bio.
+        this.SetManualPause(true);
+        if (this._telegramService is not null)
+            await this._telegramService.ChangeUserBio(bio);
+    }
+
+    internal string GetStatusText()
+    {
+        var entries = this._config?.Entries;
+        var lines = new List<string>
+        {
+            this._state.ManualPause
+                ? "State: ⏸ manual pause (auto-updates off)"
+                : this._state.IsPlaying ? "State: ▶ playing" : "State: ⏸ not playing"
+        };
+
+        if (this._state.IsPlaying)
+            lines.Add($"Track: {this._state.CurrentTrack ?? "unknown"} ({this._state.CurrentSource ?? "?"})");
+        else if (this._state.CurrentTrack is not null)
+            lines.Add($"Last track: {this._state.CurrentTrack} ({this._state.CurrentSource ?? "?"})");
+
+        lines.Add(
+            $"Polling: every {this._interval / 1000}s (wait mode: {this._waitInterval / 1000}s{(this._isWaitMode ? ", active" : "")})");
+        if (!this._state.ManualPause)
+            lines.Add($"Next check: {this._state.NextCheckAt:HH:mm:ss}");
+        lines.Add($"Telegram auth: {this._state.AuthState}");
+
+        if (entries is not null)
+        {
+            var sources = new List<string>();
+            if (entries.SpotifyAccount is not null) sources.Add("Spotify");
+            if (entries.LastFmApi is not null) sources.Add("LastFm");
+            if (entries.YandexMusicAccount is not null) sources.Add("YandexMusic");
+            lines.Add(sources.Count > 0 ? $"Sources: {string.Join(", ", sources)}" : "Sources: none configured");
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    internal string ReloadConfig()
+    {
         try
         {
-            this._cts.Cancel();
+            this._config!.Reload();
+            this.ApplyIntervalSettings();
+            var entries = this._config.Entries;
+            var notes = new List<string>
+            {
+                "Config reloaded.",
+                $"Polling: {this._interval / 1000}s, wait: {this._waitInterval / 1000}s",
+                $"Playing indicator: \"{entries.PlayingIndicator ?? "default"}\"",
+                $"Deployed mode: {(entries.Settings!.IsDeployed ? "on (no pause prompts)" : "off")}"
+            };
+            notes.Add(string.IsNullOrWhiteSpace(entries.Bot?.Token)
+                ? "Bot: disabled in config (restart the app to enable)."
+                : "Bot: token changes require an app restart.");
+            return string.Join(Environment.NewLine, notes);
         }
-        catch (ObjectDisposedException)
+        catch (Exception ex)
         {
-            // The host already finished; nothing left to cancel.
+            return $"Config reload failed: {ex.Message}";
         }
     }
+
+    internal string SetIntervalFromBot(string args)
+    {
+        if (!int.TryParse(args, out var seconds)) return "Usage: /interval <seconds> (10-300).";
+        if (seconds is < 10 or > 300) return "Interval must be between 10 and 300 seconds.";
+
+        try
+        {
+            ConfigPatcher.Patch(config =>
+            {
+                if (config["Settings"] is not JsonObject settings)
+                {
+                    settings = new JsonObject();
+                    config["Settings"] = settings;
+                }
+
+                settings["Interval"] = seconds;
+            });
+            this._config!.Reload();
+            this.ApplyIntervalSettings();
+            Utils.WriteLine($"Polling interval changed to {seconds}s (via bot, saved to config.json).");
+            return $"Interval set to {seconds}s and saved to config.json.";
+        }
+        catch (Exception ex)
+        {
+            return $"Failed to set interval: {ex.Message}";
+        }
+    }
+
+    // — Polling loop —
 
     private async Task OnTickAsync()
     {
         try
         {
+            if (this._state.ManualPause) return;
+
             if (this._spotifyService is null && this._lastFmService is null && this._yandexMusicService is null)
             {
                 Utils.WriteLine(
@@ -109,10 +235,12 @@ internal sealed class ApplicationHost
             }
 
             var isPlaying = this._musicService is not null && await this._musicService.UpdateStatusAsync();
+            this._state.IsPlaying = isPlaying;
 
             if (isPlaying)
             {
                 if (this._isWaitMode) await this.DisableWaitMode();
+                await this.NotifyStateAsync(true);
                 return;
             }
 
@@ -134,11 +262,44 @@ internal sealed class ApplicationHost
                     Utils.WriteLine($"Error setting default bio: {ex.Message}");
                 }
             }
+
+            await this.NotifyStateAsync(false);
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Error in status update: {ex.Message}");
         }
+    }
+
+    private async Task NotifyStateAsync(bool isPlaying)
+    {
+        if (this._lastNotifyPlaying == isPlaying) return;
+        this._lastNotifyPlaying = isPlaying;
+
+        if (this._bot is null) return;
+        if (this._config?.Entries.Bot is not { NotifyOnStateChange: true }) return;
+
+        var message = isPlaying
+            ? $"🎵 Playing: {this._state.CurrentTrack ?? "unknown track"} ({this._state.CurrentSource ?? "?"})"
+            : "⏸ Music paused.";
+        await this._bot.NotifyAsync(message);
+    }
+
+    private void ApplyIntervalSettings()
+    {
+        var settings = this._config!.Entries.Settings
+                       ?? throw new InvalidOperationException("Settings section is missing in config.json.");
+        this._interval = settings.Interval is >= 10 and <= 300 ? settings.Interval * 1000 : 30000;
+        this._waitInterval = settings.WaitInterval is >= 20 and <= 600
+            ? settings.WaitInterval * 1000
+            : this._interval * 2;
+
+        if (settings.Interval is < 10 or > 300)
+            Utils.WriteLine(
+                $"Warning: Settings.Interval={settings.Interval} is outside the allowed 10-300 range; using {this._interval / 1000}s.");
+        if (settings.WaitInterval is < 20 or > 600)
+            Utils.WriteLine(
+                $"Warning: Settings.WaitInterval={settings.WaitInterval} is outside the allowed 20-600 range; using {this._waitInterval / 1000}s.");
     }
 
     private Task<bool> PausePrompt()
@@ -171,6 +332,7 @@ internal sealed class ApplicationHost
     {
         try
         {
+            this._bot?.Stop();
             if (this._telegramService is not null)
             {
                 try

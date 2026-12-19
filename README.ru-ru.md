@@ -80,6 +80,39 @@ TelegramMusicStatus синхронизирует **описание профил
 
 - `LastFmApi` / `YandexMusicAccount`: по желанию.
 
+- `Bot` 🤖: необязательный бот управления — см. раздел **Бот управления** ниже.
+
+## Бот управления (необязательно) 🤖
+
+Управляйте приложением из Telegram через **отдельного бота** (свой токен, создаётся в [@BotFather](https://t.me/BotFather)). Бот работает по Bot API и полностью не зависит от вашей пользовательской сессии — отвечает даже когда MTProto-сессия недоступна.
+
+Добавьте в `config.json`:
+
+```json
+"Bot": {
+  "Token": "123456789:YOUR_BOT_TOKEN",
+  "ChatId": null,
+  "NotifyOnStateChange": true
+}
+```
+
+- Без `Token` бот выключен (нулевые накладные расходы).
+- `ChatId: null` — первый `/start` в личке закрепляет ваш чат как владельца (сохраняется в `config.json`); отвечается только владельцу. Можно указать `ChatId` вручную.
+- `NotifyOnStateChange` — уведомления о начале/паузе воспроизведения.
+
+| Команда | Действие |
+| --- | --- |
+| `/status` | текущее состояние, трек, интервал опроса, авторизация Telegram |
+| `/pause` / `/resume` | остановить / возобновить обновление bio |
+| `/setbio <текст>` | вручную выставить bio (авто-обновления встают до `/resume`) |
+| `/reload` | перечитать `config.json` (интервалы, индикатор, владелец, ...) |
+| `/interval <сек>` | интервал опроса 10–300 (сохраняется в конфиг) |
+| `/help` | список команд |
+
+Бот также сообщает владельцу о `FLOOD_WAIT` в Telegram.
+
+> **Примечание:** бот использует Bot API по прямому HTTPS. `MTProxyUrl`/`Socks5` действуют только на пользовательскую сессию.
+
 ## Регистрация Spotify Application 🎶
 
 Чтобы использовать интеграцию с Spotify, создайте приложение на [Spotify Developer Dashboard](https://developer.spotify.com/dashboard/applications). Получите Client ID и Client Secret для настройки `SpotifyApp`.
@@ -111,6 +144,7 @@ Issues и pull request'ы приветствуются: [GitHub](https://github.
 ## Используемые библиотеки 📚
 
 - [WTelegramClient](https://github.com/wiz0u/WTelegramClient) — клиент Telegram MTProto
+- [Telegram.Bot](https://github.com/TelegramBots/Telegram.Bot) — клиент Bot API для необязательного бота управления
 - [StarkSoftProxy](https://www.nuget.org/packages/StarkSoftProxy/) — SOCKS5 через `TcpHandler`, если задан `Socks5`
 - [SpotifyAPI-NET](https://github.com/JohnnyCrazy/SpotifyAPI-NET) — Spotify Web API
 - [Yandex.Music.Api](https://github.com/K1llMan/Yandex.Music.Api) — API Яндекс Музыки

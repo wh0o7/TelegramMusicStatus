@@ -16,15 +16,17 @@ public interface ITasksService
 public class TasksService : ITasksService
 {
     private readonly ITelegramStatusService _telegramService;
-    private readonly string? _playingIndicator;
+    private readonly IConfig<MainConfig> _config;
+    private readonly AppState _state;
     private readonly List<(string Label, IMusicService Service)> _sources = [];
 
-    public TasksService(ITelegramStatusService telegramService, IConfig<MainConfig> config,
+    public TasksService(ITelegramStatusService telegramService, IConfig<MainConfig> config, AppState state,
         IYandexMusicService? yandexMusicService = null, ILastFmService? lastFmService = null,
         ISpotifyMusicService? spotifyService = null)
     {
         this._telegramService = telegramService;
-        this._playingIndicator = config.Entries.PlayingIndicator;
+        this._config = config;
+        this._state = state;
 
         // Priority order: Spotify, then Last.fm, then Yandex Music.
         if (spotifyService is not null) this._sources.Add(("Spotify", spotifyService));
@@ -49,7 +51,11 @@ public class TasksService : ITasksService
                     $"({label})   Current state is {(status.IsPlaying ? "playing" : "paused")}, now playing: {status.Bio}");
 
                 if (!status.IsPlaying) continue;
-                await this._telegramService.ChangeUserBio(Utils.FormatTrackInfo(status.Bio, this._playingIndicator));
+
+                this._state.CurrentTrack = status.Bio;
+                this._state.CurrentSource = label;
+                await this._telegramService.ChangeUserBio(
+                    Utils.FormatTrackInfo(status.Bio, this._config.Entries.PlayingIndicator));
                 return true;
             }
             catch (Exception ex)

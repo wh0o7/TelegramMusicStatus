@@ -19,7 +19,9 @@ public record MainConfig(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? PlayingIndicator,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    YandexMusic? YandexMusicAccount
+    YandexMusic? YandexMusicAccount,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    BotSettings? Bot = null
 );
 
 public record Telegram(
@@ -38,3 +40,13 @@ public record SpotifyApp(string ClientId, string ClientSecret);
 public record Settings(bool IsDeployed, bool IsDefaultBioOnPause, int Interval, int WaitInterval);
 public record LastFm(string ApiKey, string Username);
 public record YandexMusic(string Token);
+
+/// <summary>
+///     Optional control-bot settings. Without <see cref="Token" /> the bot stays disabled.
+///     The bot talks to Telegram over the Bot API (direct HTTPS), independent of the
+///     MTProto user session; MTProxy/Socks5 in <c>TelegramAccount</c> do not apply to it.
+/// </summary>
+public record BotSettings(
+    string Token,
+    long? ChatId = null,
+    bool NotifyOnStateChange = true);

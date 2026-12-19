@@ -12,6 +12,10 @@ public sealed class YandexMusicService : IYandexMusicService
 {
     private readonly IConfig<MainConfig> _config;
     private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly string _deviceId = Guid.NewGuid().ToString();
+    private DateTime _lastConnectAt = DateTime.MinValue;
+
+    private static readonly TimeSpan ConnectCooldown = TimeSpan.FromSeconds(10);
 
     private YandexMusicApi? _api;
     private YnisonPlayer? _player;
@@ -29,13 +33,23 @@ public sealed class YandexMusicService : IYandexMusicService
         await this._connectLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            // Throttle reconnect storms: a cooldown after every attempt keeps a
+            // flapping connection from re-authenticating in a tight loop.
+            if (DateTime.UtcNow - this._lastConnectAt < ConnectCooldown)
+            {
+                Utils.WriteLine("(Yandex Music) Reconnect skipped (cooldown after a recent attempt).");
+                return;
+            }
+
             this._player?.Dispose();
             this._player = null;
 
             var ym = this._config.Entries.YandexMusicAccount;
             if (ym is null) return;
 
-            this._storage = new AuthStorage { DeviceId = Guid.NewGuid().ToString() };
+            // Stable device identity: reusing one DeviceId across reconnects
+            // avoids registering a "new device" on every recovery.
+            this._storage = new AuthStorage { DeviceId = this._deviceId };
 
             this._api = new YandexMusicApi();
             this._api.User.Authorize(this._storage, ym.Token);
@@ -43,6 +57,7 @@ public sealed class YandexMusicService : IYandexMusicService
             var auth = await this._api.User.GetUserAuthAsync(this._storage).ConfigureAwait(false);
             Utils.WriteLine($"Getting player...\n Current Yandex user is {Utils.ToJson(auth.Result.Account.Login)}");
 
+            this._lastConnectAt = DateTime.UtcNow;
             this._player = this._api.Ynison.GetPlayer(this._storage);
             this._player.Connect();
             await Task.Delay(5000).ConfigureAwait(false);
