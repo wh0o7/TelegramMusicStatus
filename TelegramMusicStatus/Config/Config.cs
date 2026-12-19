@@ -1,37 +1,35 @@
-﻿using System.Text.Json;
-
 namespace TelegramMusicStatus.Config;
 
-public interface IConfig<out T>
+public interface IConfig<T>
 {
+    /// <summary>Latest published configuration snapshot.</summary>
     T Entries { get; }
+
+    /// <summary>
+    ///     Atomically swaps in a new snapshot. Readers of <see cref="Entries" /> always see
+    ///     either the old or the new complete configuration, never a partial update.
+    /// </summary>
+    void Publish(T newEntries);
 }
 
-public class Config<T> : IConfig<T>
+/// <summary>
+///     In-memory holder for the current configuration snapshot. File loading lives in
+///     <c>ConfigStore</c>; <see cref="Publish" /> is the single place where a validated
+///     snapshot becomes visible to the running application (used by startup and /reload).
+/// </summary>
+public sealed class Config<T> : IConfig<T>
 {
-    public static string FilePath { get; set; } = "./config.json";
+    private T _entries;
 
-    private static T ReadConfig()
+    public Config(T initialEntries)
     {
-        var file = new FileInfo(FilePath);
-        if (!file.Exists)
-            throw new FileNotFoundException(
-                "Config file not found, please create config.json file in the root directory!");
-
-        var fileData = File.ReadAllText(file.FullName);
-        var data = JsonSerializer.Deserialize<T>(fileData);
-        if (data is null) throw new FileLoadException("Can't load " + typeof(T).Name + " config");
-        return data;
+        this._entries = initialEntries ?? throw new ArgumentNullException(nameof(initialEntries));
     }
 
-    public static async Task SaveConfig(T data)
-    {
-        var jsonData = JsonSerializer.Serialize(data, new JsonSerializerOptions
-        {
-            WriteIndented = true
-        });
-        await File.WriteAllTextAsync(FilePath, jsonData);
-    }
+    public T Entries => Volatile.Read(ref this._entries);
 
-    public T Entries { get; } = ReadConfig();
+    public void Publish(T newEntries)
+    {
+        Volatile.Write(ref this._entries, newEntries ?? throw new ArgumentNullException(nameof(newEntries)));
+    }
 }
