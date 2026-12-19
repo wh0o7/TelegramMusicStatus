@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <!-- Same shared source link as the two production apps: the cross-process config
+             test must exercise the real ConfigStore, not a copy of it. -->
+        <Compile Include="..\Shared\ConfigStore.cs" Link="Config\ConfigStore.cs" />
+    </ItemGroup>
+
+</Project>

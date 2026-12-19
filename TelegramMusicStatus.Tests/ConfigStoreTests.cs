@@ -215,6 +215,59 @@ public class ConfigStoreTests : IDisposable
         Assert.Null(typed.BioTemplates);
         Assert.Null(typed.RestoreBio);
         Assert.Equal(0, typed.PublishDelaySeconds);
+        Assert.False(typed.AllowNonAtomicConfigWrites); // opt-in, default off
         Assert.Equal(30, typed.Settings!.Interval);
+    }
+
+    [Fact]
+    public async Task Patch_NewFile_IsCreatedWith0600()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var store = new ConfigStore(this._path); // file does not exist yet
+        await store.PatchAsync(config => config["Secret"] = "value");
+
+        var mode = File.GetUnixFileMode(this._path);
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode); // no group/other bits
+        Assert.Equal(0, mode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                               UnixFileMode.OtherRead | UnixFileMode.OtherWrite));
+    }
+
+    [Fact]
+    public async Task Patch_KeepsPersistentLockFile_NoDeleteOnClose()
+    {
+        // The .lock file must persist after the patch: deleting it (DeleteOnClose) would
+        // race another process that just opened the same path.
+        await new ConfigStore(this._path).PatchAsync(config => config["X"] = 1);
+
+        Assert.True(File.Exists(this._path + ".lock"));
+        Assert.Empty(Directory.GetFiles(this._directory, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task Patch_AtomicFallbackDisabled_ThrowsAndKeepsTargetUntouched()
+    {
+        // Force the atomic rename to fail: the target is a directory, not a file.
+        var dirTarget = Path.Combine(this._directory, "config-as-dir");
+        Directory.CreateDirectory(dirTarget);
+        var store = new ConfigStore(dirTarget) { AllowInPlaceFallback = false };
+
+        var ex = await Assert.ThrowsAsync<IOException>(() =>
+            store.PatchAsync(config => config["X"] = 1));
+
+        Assert.Contains("AllowNonAtomicConfigWrites", ex.Message);
+        Assert.True(Directory.Exists(dirTarget)); // original target untouched
+        Assert.False(File.Exists(dirTarget + ".tmp") || Directory.Exists(dirTarget + ".tmp"));
+    }
+
+    [Fact]
+    public async Task Patch_CorruptExistingFile_IsNeverReplaced()
+    {
+        // Belt and braces: a corrupt config must survive even with the fallback flag on.
+        await File.WriteAllTextAsync(this._path, "{ not json");
+        var store = new ConfigStore(this._path) { AllowInPlaceFallback = true };
+
+        await Assert.ThrowsAnyAsync<Exception>(() => store.PatchAsync(config => config["X"] = 1));
+        Assert.Equal("{ not json", await File.ReadAllTextAsync(this._path));
     }
 }

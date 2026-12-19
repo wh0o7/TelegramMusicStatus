@@ -181,4 +181,51 @@ public class BioFormatterTests
         Assert.True(result.Length <= 70, $"Length is {result.Length}");
         Assert.EndsWith("...", result);
     }
+
+    [Fact]
+    public void ApplyLengthLimit_FlagEmoji_IsOneGrapheme_NotSplit()
+    {
+        // 🇪🇪 is two regional indicators: one text element, four UTF-16 units.
+        var flag = "\U0001F1EA\U0001F1EA";
+        var text = flag + new string('x', 70); // 1 element + 70 chars > 70 limit
+
+        var result = BioFormatter.ApplyLengthLimit(text);
+
+        Assert.StartsWith(flag, result); // the whole cluster stays intact at the cut point
+        Assert.EndsWith("...", result);
+        Assert.True(BioFormatter.TextElementLength(result) <= 70);
+    }
+
+    [Fact]
+    public void ApplyLengthLimit_FamilyEmoji_IsOneGrapheme_NotSplit()
+    {
+        var family = "\U0001F468‍\U0001F469‍\U0001F467‍\U0001F466"; // 👨‍👩‍👧‍👦
+        var text = family + new string('x', 70);
+
+        var result = BioFormatter.ApplyLengthLimit(text);
+
+        Assert.StartsWith(family, result); // the whole cluster stays intact
+        Assert.True(BioFormatter.TextElementLength(result) <= 70);
+    }
+
+    [Fact]
+    public void ApplyLengthLimit_UnderLimit_MixedCyrillicAndEmojiUntouched()
+    {
+        var text = "Привет, мир! 🎵曲がり道";
+
+        Assert.Equal(text, BioFormatter.ApplyLengthLimit(text));
+    }
+
+    [Fact]
+    public void Format_EmojiInTitle_PreservedAsWholeClusters()
+    {
+        var track = Track("Артист", "Трек \U0001F3B5", null);
+        var context = new BioContext("Spotify", "🎵", null);
+
+        var result = BioFormatter.Format("{artist} - {title}", track, context);
+
+        Assert.Contains("Артист", result);
+        Assert.Contains("\U0001F3B5", result); // not a lone surrogate half
+        Assert.DoesNotContain("�", result);
+    }
 }

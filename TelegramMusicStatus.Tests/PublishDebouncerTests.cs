@@ -99,4 +99,43 @@ public class PublishDebouncerTests
         Assert.False(debouncer.ShouldPublish("", Delay));
         Assert.False(debouncer.ShouldPublish(null!, Delay));
     }
+
+    [Fact]
+    public void MarkInterrupted_RestartsWindowForSameKey()
+    {
+        var time = new FakeTimeProvider();
+        var debouncer = new PublishDebouncer(time);
+
+        Assert.False(debouncer.ShouldPublish("A", Delay)); // t0: window starts
+        time.Advance(TimeSpan.FromSeconds(10));
+        debouncer.MarkInterrupted(); // provider outage during the window
+
+        // The next sighting must re-confirm from scratch, not resume on elapsed time.
+        Assert.False(debouncer.ShouldPublish("A", Delay)); // t10: window restarted
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.True(debouncer.ShouldPublish("A", Delay));  // t20: re-confirmed
+    }
+
+    [Fact]
+    public void MarkInterrupted_WithoutPending_IsHarmless()
+    {
+        var time = new FakeTimeProvider();
+        var debouncer = new PublishDebouncer(time);
+
+        debouncer.MarkInterrupted(); // nothing pending — no state to corrupt
+
+        Assert.False(debouncer.ShouldPublish("A", Delay));
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.True(debouncer.ShouldPublish("A", Delay));
+    }
+
+    [Fact]
+    public void MarkInterrupted_ZeroDelay_StillPublishesImmediately()
+    {
+        var debouncer = new PublishDebouncer(new FakeTimeProvider());
+        _ = debouncer.ShouldPublish("A", TimeSpan.Zero);
+        debouncer.MarkInterrupted();
+
+        Assert.True(debouncer.ShouldPublish("A", TimeSpan.Zero));
+    }
 }

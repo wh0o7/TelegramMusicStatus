@@ -17,16 +17,17 @@ internal sealed class FakeTelegramStatusService : ITelegramStatusService
 
     public Task InitializeAsync() => Task.CompletedTask;
 
-    public async Task<bool> ChangeUserBio(string? bio)
+    public async Task<BioPublishResult> ChangeUserBioAsync(string? bio, BioUpdateKind kind,
+        int? expectedGeneration = null, CancellationToken cancellationToken = default)
     {
         this.WriteAttempts++;
-        if (this.FailWrites) return false;
+        if (this.FailWrites) return BioPublishResult.Failed;
         this.Writes.Add(bio);
         this.LiveBio = bio;
         var handlers = this.BioChanged;
         if (handlers is not null)
             await handlers(bio);
-        return true;
+        return BioPublishResult.Updated;
     }
 
     public Task<string?> GetUserBioAsync()
@@ -35,9 +36,46 @@ internal sealed class FakeTelegramStatusService : ITelegramStatusService
         return Task.FromResult(this.LiveBio);
     }
 
-    public Task SetUserDefaultBio() => Task.CompletedTask;
+    public Task<BioPublishResult> SetUserDefaultBioAsync(BioUpdateKind kind,
+        int? expectedGeneration = null) => Task.FromResult(BioPublishResult.Unchanged);
+
+    public Task<bool> DrainWritesAsync(TimeSpan timeout) => Task.FromResult(true);
 
     public Task Close() => Task.CompletedTask;
+}
+
+/// <summary>
+///     Fake for the single Telegram bio boundary (ITelegramBioClient): serves a live bio,
+///     records writes, and can block or fail on demand to model in-flight writes and
+///     Telegram errors — no network, no tokens.
+/// </summary>
+internal sealed class FakeBioClient : ITelegramBioClient
+{
+    public List<string?> Writes { get; } = [];
+    public string? Live { get; set; }
+    public int SetCalls { get; private set; }
+    public int GetCalls { get; private set; }
+
+    /// <summary>Invoked inside SetBioAsync before the write lands — for blocking/failing.</summary>
+    public Func<string?, Task>? OnSet { get; set; }
+
+    /// <summary>Invoked inside GetBioAsync before the value is returned — for re-entrancy.</summary>
+    public Func<Task>? OnGet { get; set; }
+
+    public async Task<string?> GetBioAsync()
+    {
+        this.GetCalls++;
+        if (this.OnGet is not null) await this.OnGet();
+        return this.Live;
+    }
+
+    public async Task SetBioAsync(string? bio)
+    {
+        this.SetCalls++;
+        if (this.OnSet is not null) await this.OnSet(bio);
+        this.Writes.Add(bio);
+        this.Live = bio;
+    }
 }
 
 /// <summary>

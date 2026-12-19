@@ -101,7 +101,7 @@ public class RestoreBioTests : IDisposable
         var service = await this.CreateInitializedAsync();
 
         // The app publishes a track status (live bio and last-set move together).
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
         Assert.Equal(1, this._telegram.GetUserBioCalls); // capture only so far
 
         // Inside the window: no restore, and crucially no profile read.
@@ -120,7 +120,7 @@ public class RestoreBioTests : IDisposable
     public async Task Restore_SkipsWhenUserChangedBioManually()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
 
         // The user edits the bio outside the app.
         this._telegram.LiveBio = "my own new bio";
@@ -139,7 +139,7 @@ public class RestoreBioTests : IDisposable
     public async Task Restore_UnknownLiveBio_AbortsWithoutWriting()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
         this._telegram.LiveBio = null; // unreadable → unknown → abort
         this._time.Advance(TimeSpan.FromSeconds(90));
 
@@ -151,7 +151,7 @@ public class RestoreBioTests : IDisposable
     public async Task Restore_AttemptsAreBounded()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
         this._time.Advance(TimeSpan.FromSeconds(90));
 
         this._telegram.FailWrites = true; // Telegram keeps failing (e.g. FLOOD_WAIT)
@@ -171,7 +171,7 @@ public class RestoreBioTests : IDisposable
     public async Task Restore_AlreadyRestored_IsNoOpWithoutNetwork()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("my original bio"); // app "set" equals original
+        await this._telegram.ChangeUserBioAsync("my original bio", BioUpdateKind.Manual); // app "set" equals original
         var readsAfterSetup = this._telegram.GetUserBioCalls;
 
         Assert.Equal(RestoreOutcome.AlreadyDone, await service.TryRestoreAsync());
@@ -182,7 +182,7 @@ public class RestoreBioTests : IDisposable
     public async Task Restore_OnPause_IgnoresIdleWindow()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
         this._time.Advance(TimeSpan.FromSeconds(5)); // far from the 60s window
 
         Assert.Equal(RestoreOutcome.Done, await service.TryRestoreAsync(ignoreIdleWindow: true));
@@ -210,7 +210,7 @@ public class RestoreBioTests : IDisposable
     public async Task StateFile_ContainsOnlyDocumentedNonSecretKeys()
     {
         await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
 
         var state = JsonNode.Parse(await File.ReadAllTextAsync(this._statePath))!.AsObject();
         var allowed = new[] { "AccountId", "OriginalBio", "LastSet", "LastPlayingAt" };
@@ -228,7 +228,7 @@ public class RestoreBioTests : IDisposable
     public async Task NotePlaying_ResetsAttempts_AndUpdatesIdleClock()
     {
         var service = await this.CreateInitializedAsync();
-        await this._telegram.ChangeUserBio("Now Playing: Artist - Title");
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
         this._time.Advance(TimeSpan.FromSeconds(90));
 
         this._telegram.FailWrites = true;
@@ -243,5 +243,73 @@ public class RestoreBioTests : IDisposable
         Assert.Equal(RestoreOutcome.NotDue, await service.TryRestoreAsync()); // window restarted
         Assert.Equal(RestoreOutcome.Done, await service.TryRestoreAsync(ignoreIdleWindow: true));
         Assert.Equal("my original bio", this._telegram.LiveBio);
+    }
+
+    [Fact]
+    public async Task Restore_EmptyOriginal_IsValidAndRestored()
+    {
+        // An empty Telegram "about" is a legitimate original bio — never treated as missing.
+        this._telegram.LiveBio = "";
+        var service = this.CreateService();
+        await service.InitializeAsync();
+
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
+        Assert.Equal(RestoreOutcome.Done, await service.TryRestoreAsync(ignoreIdleWindow: true));
+
+        Assert.Equal("", this._telegram.LiveBio); // restored to empty, not skipped
+        Assert.Contains("", this._telegram.Writes);
+        var state = JsonNode.Parse(await File.ReadAllTextAsync(this._statePath))!.AsObject();
+        Assert.Equal("", state["OriginalBio"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Initialize_AfterCrash_RestoresOriginalWhenGuardPasses()
+    {
+        // First run publishes a track status and "crashes" (state file stays on disk).
+        var firstRun = await this.CreateInitializedAsync();
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
+
+        // Restart with the leftover track status still live: the idle window has passed,
+        // the guard passes (live == persisted last-set), so the original is restored.
+        this._time.Advance(TimeSpan.FromSeconds(90));
+        this._telegram.LiveBio = "Now Playing: Artist - Title";
+        var secondRun = this.CreateService();
+        await secondRun.InitializeAsync();
+
+        Assert.Equal("my original bio", this._telegram.LiveBio);
+        Assert.Equal(RestoreOutcome.AlreadyDone, await secondRun.TryRestoreAsync()); // no second write
+    }
+
+    [Fact]
+    public async Task StateFileWriteError_NeverCausesRepublishLoop()
+    {
+        if (OperatingSystem.IsWindows()) return; // directory modes are a POSIX concept
+
+        var service = await this.CreateInitializedAsync();
+        await this._telegram.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Manual);
+
+        // Break persistence: the state directory becomes read-only.
+        var stateDir = Path.GetDirectoryName(this._statePath)!;
+        var originalMode = File.GetUnixFileMode(stateDir);
+        File.SetUnixFileMode(stateDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            // A new track publication cannot persist LastSet — in-memory state still works
+            // and the failure is contained (no exception reaches the caller).
+            await this._telegram.ChangeUserBioAsync("Now Playing: Other - Track", BioUpdateKind.Manual);
+
+            Assert.Equal(RestoreOutcome.Done, await service.TryRestoreAsync(ignoreIdleWindow: true));
+            var writesAfterRestore = this._telegram.Writes.Count;
+
+            // The state write failed, but that must never trigger a re-publish loop:
+            // the next evaluation is a no-op without touching Telegram.
+            Assert.Equal(RestoreOutcome.AlreadyDone, await service.TryRestoreAsync(ignoreIdleWindow: true));
+            Assert.Equal(writesAfterRestore, this._telegram.Writes.Count);
+            Assert.Equal("my original bio", this._telegram.LiveBio);
+        }
+        finally
+        {
+            File.SetUnixFileMode(stateDir, originalMode);
+        }
     }
 }
