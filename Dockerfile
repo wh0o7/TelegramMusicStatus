@@ -15,5 +15,4 @@ RUN dotnet publish "TelegramMusicStatus.csproj" -c Release -o /app/publish /p:Us
 FROM base AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
-EXPOSE 5543
 ENTRYPOINT ["dotnet", "TelegramMusicStatus.dll"]

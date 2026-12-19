@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Show dotnet info
+        run: dotnet --info
+
+      - name: Build
+        run: dotnet build TelegramMusicStatus.sln -c Release
+
+      - name: Test
+        run: |
+          dotnet test TelegramMusicStatus.sln -c Release --no-build \
+            --verbosity normal \
+            --logger "trx;LogFileName=results.trx" --results-directory TestResults
+          TOTAL=$(sed -n 's/.*Counters total="\([0-9]*\)".*/\1/p' TestResults/results.trx | head -1)
+          echo "Executed tests: ${TOTAL:-none}"
+          test -n "$TOTAL" && test "$TOTAL" -gt 0
