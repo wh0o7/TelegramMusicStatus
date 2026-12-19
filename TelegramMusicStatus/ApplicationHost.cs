@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using SharedConfig;
 using TelegramMusicStatus.Config;
+using TelegramMusicStatus.Models;
 using TelegramMusicStatus.Services;
 
 namespace TelegramMusicStatus;
@@ -50,6 +51,9 @@ internal sealed class ApplicationHost
                     "Invalid config.json:\n- " + string.Join("\n- ", validation.Errors));
             foreach (var warning in validation.Warnings)
                 Utils.WriteLine($"Config warning: {warning}");
+
+            // Explicit opt-in for the legacy in-place write path (see ConfigStore docs).
+            configStore.AllowInPlaceFallback = entries.AllowNonAtomicConfigWrites;
 
             var configInstance = new Config<MainConfig>(entries);
             this._config = configInstance;
@@ -157,16 +161,27 @@ internal sealed class ApplicationHost
     /// </summary>
     internal async Task SetManualPauseAsync(bool paused)
     {
+        // Block new automatic writes first, then invalidate anything already queued.
         this._state.ManualPause = paused;
         this._state.BumpGeneration();
         if (paused) this._state.Debouncer.Clear();
         Utils.WriteLine(paused ? "Tracking paused (via bot)." : "Tracking resumed (via bot).");
 
-        if (paused && this._restore is not null && (this._config?.Entries.RestoreBio?.OnPause ?? false))
-            await this._restore.TryRestoreAsync(ignoreIdleWindow: true);
+        if (paused && this._telegramService is not null)
+        {
+            // Settle an already-started write before the pause-restore is confirmed —
+            // bounded, so a hung Telegram call never blocks the command (we then proceed
+            // without the ordering guarantee rather than waiting on a FLOOD_WAIT).
+            var settled = await this._telegramService.DrainWritesAsync(TimeSpan.FromSeconds(3));
+            if (!settled)
+                Utils.WriteLine("Pause: an in-flight bio write did not settle within 3s — proceeding.");
+
+            if (this._restore is not null && (this._config?.Entries.RestoreBio?.OnPause ?? false))
+                await this._restore.TryRestoreAsync(ignoreIdleWindow: true);
+        }
     }
 
-    internal async Task SetBioFromBotAsync(string bio)
+    internal async Task<BioPublishResult> SetBioFromBotAsync(string bio)
     {
         // Pause first (generation bump included) so no automatic update can overwrite
         // the manual bio; the write itself is manual and bypasses the pause gate.
@@ -174,8 +189,8 @@ internal sealed class ApplicationHost
         this._state.BumpGeneration();
         this._state.Debouncer.Clear();
         Utils.WriteLine("Tracking paused (via bot, after /setbio).");
-        if (this._publisher is not null)
-            await this._publisher.PublishManualAsync(bio);
+        if (this._publisher is null) return BioPublishResult.Failed;
+        return await this._publisher.PublishManualAsync(bio);
     }
 
     internal string GetStatusText()
@@ -231,22 +246,23 @@ internal sealed class ApplicationHost
     /// </summary>
     internal async Task<string> ReloadConfigAsync()
     {
+        var outcome = await ConfigReloadPipeline.ApplyAsync(this._configStore!, this._config!);
+        if (!outcome.Applied)
+            return "Config reload failed (old settings kept):\n- " + string.Join("\n- ", outcome.Errors);
+
+        // One immutable snapshot is now live: bump the generation so every decision made
+        // under the previous config (an in-flight poll or publication) is discarded, and
+        // refresh the write-mode flag from the fresh entries.
+        this._state.BumpGeneration();
+        this._configStore!.AllowInPlaceFallback = outcome.Entries!.AllowNonAtomicConfigWrites;
+        this.ApplyIntervalSettings();
+
         try
         {
-            var doc = await this._configStore!.ReadAsync();
-            var fresh = doc.Deserialize<MainConfig>()
-                        ?? throw new JsonException("config.json is empty or is not a JSON object.");
-
-            var validation = MainConfigValidation.Validate(fresh);
-            if (validation.Errors.Count > 0)
-                return "Config reload failed (old settings kept):\n- " + string.Join("\n- ", validation.Errors);
-
-            this._config!.Publish(fresh);
-            this.ApplyIntervalSettings();
-
             var entries = this._config.Entries;
             var notes = new List<string> { "Config reloaded." };
-            notes.AddRange(validation.Warnings.Select(w => $"Warning: {w}"));
+            notes.Add("Generation bumped — publications from the previous config are discarded.");
+            notes.AddRange(outcome.Warnings.Select(w => $"Warning: {w}"));
             notes.Add($"Polling: {this._interval / 1000}s, wait: {this._waitInterval / 1000}s");
             notes.Add($"Playing indicator: \"{entries.PlayingIndicator ?? "default"}\"");
             notes.Add($"Deployed mode: {(entries.Settings!.IsDeployed ? "on (no pause prompts)" : "off")}");
@@ -326,10 +342,21 @@ internal sealed class ApplicationHost
             // every publication below stale (checked again right before each write).
             var generation = this._state.Generation;
 
-            var isPlaying = this._musicService is not null && await this._musicService.UpdateStatusAsync();
-            this._state.IsPlaying = isPlaying;
+            var poll = this._musicService is not null
+                ? await this._musicService.UpdateStatusAsync()
+                : new PollResult(AnyPlaying: false, AnyConfirmed: false);
 
-            if (isPlaying)
+            // The poll ran under the old configuration/pause state: discard it entirely —
+            // the next tick re-reads everything under the fresh state.
+            if (generation != this._state.Generation || this._state.IsShuttingDown)
+            {
+                Utils.WriteLine("Poll result discarded (pause, config or shutdown changed during the poll).");
+                return;
+            }
+
+            this._state.IsPlaying = poll.AnyPlaying;
+
+            if (poll.AnyPlaying)
             {
                 this._restore?.NotePlaying();
                 if (this._isWaitMode) await this.DisableWaitMode();
@@ -337,7 +364,10 @@ internal sealed class ApplicationHost
                 return;
             }
 
-            await this._restore.NoteStoppedSafeAsync();
+            // A provider-confirmed stop ends the playing episode; an all-provider outage is
+            // NOT a stop (no restore start, no bio block, no "paused" notification).
+            if (poll.AnyConfirmed) await this._restore.NoteStoppedSafeAsync();
+            else Utils.WriteLine("Music providers did not confirm a stop (errors) — state unknown, nothing restored.");
 
             var entries = this._config?.Entries;
             var settings = entries?.Settings;
@@ -346,9 +376,10 @@ internal sealed class ApplicationHost
                 if (!await this.PausePrompt()) return;
             }
 
-            if (!this._isWaitMode) await this.EnableWaitMode();
+            if (poll.AnyConfirmed && !this._isWaitMode) await this.EnableWaitMode();
 
-            if (entries is not null && generation == this._state.Generation && !this._state.IsShuttingDown)
+            if (poll.AnyConfirmed && entries is not null && generation == this._state.Generation &&
+                !this._state.IsShuttingDown)
             {
                 var handled = await this.TryIdleRestoreOrTemplateAsync(entries, generation);
                 if (!handled && settings is not null && settings.IsDefaultBioOnPause &&
@@ -357,7 +388,7 @@ internal sealed class ApplicationHost
                 {
                     try
                     {
-                        await this._telegramService.SetUserDefaultBio();
+                        await this._telegramService.SetUserDefaultBioAsync(BioUpdateKind.Automatic, generation);
                     }
                     catch (Exception ex)
                     {
@@ -366,7 +397,7 @@ internal sealed class ApplicationHost
                 }
             }
 
-            await this.NotifyStateAsync(false);
+            if (poll.AnyConfirmed) await this.NotifyStateAsync(false);
         }
         catch (Exception ex)
         {
@@ -397,7 +428,7 @@ internal sealed class ApplicationHost
         {
             var bio = BioFormatter.Format(pausedTemplate, this._state.PausedTrack,
                 new BioContext(this._state.PausedSource, indicator, original));
-            if (await this._publisher!.PublishAutoAsync(bio, generation))
+            if (await this._publisher!.PublishAutoAsync(bio, generation) == BioPublishResult.Updated)
                 return true;
         }
 
@@ -408,7 +439,7 @@ internal sealed class ApplicationHost
             idle >= idleThreshold)
         {
             var bio = BioFormatter.Format(idleTemplate, null, new BioContext(null, indicator, original));
-            if (await this._publisher!.PublishAutoAsync(bio, generation))
+            if (await this._publisher!.PublishAutoAsync(bio, generation) == BioPublishResult.Updated)
                 return true;
         }
 
@@ -491,9 +522,15 @@ internal sealed class ApplicationHost
 
                 if (!restoreHandled)
                 {
+                    // Bounded like the restore itself: the first Ctrl+C must never hang on
+                    // a slow Telegram call (a second Ctrl+C still force-quits regardless).
                     try
                     {
-                        await this._telegramService.SetUserDefaultBio();
+                        var defaultBioTask = this._telegramService
+                            .SetUserDefaultBioAsync(BioUpdateKind.Restore);
+                        var winner = await Task.WhenAny(defaultBioTask, Task.Delay(TimeSpan.FromSeconds(5)));
+                        if (winner == defaultBioTask) await defaultBioTask;
+                        else Utils.WriteLine("Default bio on exit did not settle within 5s — skipping.");
                     }
                     catch (Exception ex)
                     {

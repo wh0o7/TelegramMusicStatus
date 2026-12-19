@@ -236,9 +236,19 @@ internal sealed class TelegramBotService : IBotNotifier
                         break;
                     }
 
-                    await this._host.SetBioFromBotAsync(args);
-                    await this.ReplyAsync(owner.Value,
-                        $"Bio set to: {args}\nAuto-updates are paused, send /resume to continue.");
+                    var setResult = await this._host.SetBioFromBotAsync(args);
+                    await this.ReplyAsync(owner.Value, setResult switch
+                    {
+                        BioPublishResult.Updated =>
+                            $"Bio set to: {args}\nAuto-updates are paused, send /resume to continue.",
+                        BioPublishResult.Unchanged =>
+                            $"Bio is already set to that value.\nAuto-updates are paused, send /resume to continue.",
+                        BioPublishResult.Superseded =>
+                            "Bio change was not applied (the app is shutting down).",
+                        BioPublishResult.RateLimited =>
+                            "Telegram FLOOD_WAIT — the bio change was skipped, try again later.",
+                        _ => "Failed to set the bio (Telegram error) — nothing was changed."
+                    });
                     break;
                 case "/reload":
                     await this.ReplyAsync(owner.Value, await this._host.ReloadConfigAsync());

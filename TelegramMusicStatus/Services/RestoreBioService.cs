@@ -156,6 +156,11 @@ public sealed class RestoreBioService
     {
         if (!this.Enabled) return RestoreOutcome.NotDue;
 
+        // Capture the generation before any network work: a /setbio, /resume, /reload or
+        // shutdown during the guard-read or the write itself invalidates this attempt
+        // (the write re-validates it inside the single decision point).
+        var generation = this._state.Generation;
+
         // The feature may have been enabled later via /reload: capture on first use
         // (a single profile read, not one per tick; a failed read gives up for the session).
         if (!this._hasOriginal && !this._captureGivenUp)
@@ -195,17 +200,30 @@ public sealed class RestoreBioService
             return RestoreOutcome.UserModified;
         }
 
-        this._restoreAttempts++;
-        var ok = await this._telegram.ChangeUserBio(this._originalBio);
-        if (ok)
+        // Typed result: only a real failed attempt consumes the per-episode budget.
+        // Superseded (a newer command won) and RateLimited (no request went out) do not —
+        // the episode is still healthy and will simply be evaluated again next tick.
+        var result = await this._telegram.ChangeUserBioAsync(this._originalBio, BioUpdateKind.Restore,
+            generation);
+        switch (result)
         {
-            Utils.WriteLine("RestoreBio: original bio restored.");
-            return RestoreOutcome.Done;
+            case BioPublishResult.Updated:
+                Utils.WriteLine("RestoreBio: original bio restored.");
+                return RestoreOutcome.Done;
+            case BioPublishResult.Unchanged:
+                return RestoreOutcome.AlreadyDone;
+            case BioPublishResult.Superseded:
+                Utils.WriteLine("RestoreBio: restore superseded by a newer command — not counted.");
+                return RestoreOutcome.NotDue;
+            case BioPublishResult.RateLimited:
+                Utils.WriteLine("RestoreBio: Telegram rate limit — no request sent, not counted.");
+                return RestoreOutcome.NotDue;
+            default:
+                this._restoreAttempts++;
+                Utils.WriteLine(
+                    $"RestoreBio: restore attempt {this._restoreAttempts}/{MaxRestoreAttempts} failed (Telegram error).");
+                return RestoreOutcome.NotDue;
         }
-
-        Utils.WriteLine(
-            $"RestoreBio: restore attempt {this._restoreAttempts}/{MaxRestoreAttempts} failed (Telegram error or FLOOD_WAIT).");
-        return RestoreOutcome.NotDue;
     }
 
     private TimeSpan IdleFor()

@@ -9,8 +9,13 @@ public interface ITasksService
     ///     Checks the configured music sources in priority order and updates the
     ///     Telegram bio of the first source that is currently playing.
     /// </summary>
-    /// <returns><c>true</c> if any source reported playing.</returns>
-    Task<bool> UpdateStatusAsync();
+    /// <returns>
+    ///     <c>AnyPlaying</c> — some source reported playing;
+    ///     <c>AnyConfirmed</c> — the round contains a provider-confirmed answer, i.e. the
+    ///     "nothing is playing" conclusion is trustworthy (an all-provider outage yields
+    ///     <c>false</c> and must not be treated as a stop).
+    /// </returns>
+    Task<PollResult> UpdateStatusAsync();
 }
 
 public class TasksService : ITasksService
@@ -37,13 +42,14 @@ public class TasksService : ITasksService
         if (yandexMusicService is not null) this._sources.Add(("YandexMusic", yandexMusicService));
     }
 
-    public async Task<bool> UpdateStatusAsync()
+    public async Task<PollResult> UpdateStatusAsync()
     {
         // Capture the generation once: any /pause, /resume, /setbio, /reload or shutdown
         // during this poll invalidates the result before it reaches Telegram.
         var generation = this._state.Generation;
         var entries = this._config.Entries;
         var anyAnswered = false;
+        var anyError = false;
         TrackInfo? pausedTrack = null;
         string? pausedSource = null;
 
@@ -58,10 +64,12 @@ public class TasksService : ITasksService
             {
                 // A failing source must not block the remaining ones (provider isolation).
                 Utils.WriteLine($"({label})   Error: {ex.Message}");
+                anyError = true;
                 continue;
             }
 
-            if (status.State != PlayState.Error) anyAnswered = true;
+            if (status.State == PlayState.Error) anyError = true;
+            else anyAnswered = true;
 
             switch (status.State)
             {
@@ -73,6 +81,10 @@ public class TasksService : ITasksService
                     this._state.PausedTrack = null;
                     this._state.PausedSource = null;
 
+                    // A provider outage during this round forces the delayed publication to
+                    // re-confirm from scratch on the next sighting (see PublishDebouncer).
+                    if (anyError) this._state.Debouncer.MarkInterrupted();
+
                     var delay = TimeSpan.FromSeconds(Math.Max(0, entries.PublishDelaySeconds));
                     if (this._state.Debouncer.ShouldPublish(track.Key, delay))
                     {
@@ -80,12 +92,14 @@ public class TasksService : ITasksService
                         var bio = BioFormatter.Format(entries.BioTemplates?.Playing, track,
                             new BioContext(label, indicator, this._restore?.OriginalBioForTemplate));
                         var published = await this._publisher.PublishAutoAsync(bio, generation);
-                        if (!published && generation == this._state.Generation && !this._state.ManualPause &&
+                        if (published != BioPublishResult.Updated &&
+                            generation == this._state.Generation && !this._state.ManualPause &&
                             !this._state.IsShuttingDown)
-                            Utils.WriteLine($"({label})   Bio publish failed (Telegram error) — will retry next poll.");
+                            Utils.WriteLine($"({label})   Bio publish {published} — will retry next poll.");
                     }
 
-                    return true;
+                    // A playing source is itself a confirmed answer.
+                    return new PollResult(AnyPlaying: true, AnyConfirmed: true);
                 }
                 case PlayState.Paused when status.Track is not null:
                     // Remember the first paused track (priority order) for the Paused template.
@@ -106,10 +120,19 @@ public class TasksService : ITasksService
         this._state.PausedTrack = pausedTrack;
         this._state.PausedSource = pausedSource;
 
-        // A confirmed stop (at least one provider answered) clears any pending delayed
-        // publication; an all-provider outage does not.
-        if (anyAnswered) this._state.Debouncer.Clear();
+        var confirmed = anyAnswered && !anyError;
+        if (confirmed)
+        {
+            // A provider-confirmed stop clears any pending delayed publication.
+            this._state.Debouncer.Clear();
+        }
+        else if (anyError)
+        {
+            // Outage: keep the pending track alive but force re-confirmation, so a stale
+            // publication is never resumed purely on elapsed time after long unavailability.
+            this._state.Debouncer.MarkInterrupted();
+        }
 
-        return false;
+        return new PollResult(AnyPlaying: false, AnyConfirmed: confirmed);
     }
 }

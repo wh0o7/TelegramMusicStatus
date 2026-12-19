@@ -13,6 +13,7 @@ public sealed class PublishDebouncer
 
     private string? _pendingKey;
     private long _firstSeen;
+    private bool _interrupted;
 
     public PublishDebouncer(TimeProvider time)
     {
@@ -43,15 +44,36 @@ public sealed class PublishDebouncer
             // Track change (or first sighting): restart the window, publish nothing yet.
             this._pendingKey = key;
             this._firstSeen = now;
+            this._interrupted = false;
+            return false;
+        }
+
+        if (this._interrupted)
+        {
+            // The previous round contained provider errors: re-confirm this track from
+            // scratch instead of resuming the old window purely on elapsed time.
+            this._interrupted = false;
+            this._firstSeen = now;
             return false;
         }
 
         return this._time.GetElapsedTime(this._firstSeen) >= delay;
     }
 
+    /// <summary>
+    ///     Flags the pending publication as unconfirmed: the next sighting of the same track
+    ///     restarts its delay window, so a long provider outage never leads to a stale
+    ///     publication being resumed on elapsed time alone.
+    /// </summary>
+    public void MarkInterrupted()
+    {
+        if (this._pendingKey is not null) this._interrupted = true;
+    }
+
     /// <summary>Drops the pending publication (confirmed stop, /pause, manual set).</summary>
     public void Clear()
     {
         this._pendingKey = null;
+        this._interrupted = false;
     }
 }

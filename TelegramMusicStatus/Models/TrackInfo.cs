@@ -61,3 +61,10 @@ public sealed record TrackStatus(PlayState State, TrackInfo? Track)
     public static TrackStatus Playing(TrackInfo? track) => new(PlayState.Playing, track);
     public static TrackStatus Paused(TrackInfo? track) => new(PlayState.Paused, track);
 }
+
+/// <summary>
+///     Result of one polling round. <c>AnyConfirmed</c> distinguishes "providers agree
+///     nothing is playing" from "every provider failed" — only a confirmed stop may clear
+///     delayed publications or start a restore episode, never a transient outage.
+/// </summary>
+public sealed record PollResult(bool AnyPlaying, bool AnyConfirmed);
