@@ -1,4 +1,5 @@
 using Hqub.Lastfm;
+using Hqub.Lastfm.Entities;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Models;
 
