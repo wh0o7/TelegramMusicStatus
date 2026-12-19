@@ -31,3 +31,11 @@ jobs:
           TOTAL=$(sed -n 's/.*Counters total="\([0-9]*\)".*/\1/p' TestResults/results.trx | head -1)
           echo "Executed tests: ${TOTAL:-none}"
           test -n "$TOTAL" && test "$TOTAL" -gt 0
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/
+          if-no-files-found: ignore
