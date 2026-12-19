@@ -113,9 +113,12 @@ public class ConfigStoreTests : IDisposable
         var tasks = new List<Task>();
         for (var i = 0; i < 10; i++)
         {
+            // Per-iteration copies: a for-loop variable is a single captured storage,
+            // so the closure must not read the loop variable itself.
             var key = $"Key{i}";
+            var value = i;
             var target = i % 2 == 0 ? storeA : storeB;
-            tasks.Add(target.PatchAsync(config => config[key] = i));
+            tasks.Add(target.PatchAsync(config => config[key] = value));
         }
 
         await Task.WhenAll(tasks);

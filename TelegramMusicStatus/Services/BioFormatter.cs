@@ -35,7 +35,8 @@ public static class BioFormatter
         {
             // Legacy format: {indicator} {artist} - {title} — single implementation in Utils
             // so template-less behaviour stays byte-identical to the pre-template version.
-            return Utils.FormatTrackInfo(context.Indicator, track?.FallbackTitle ?? "");
+            // Note the parameter order: FormatTrackInfo(input, indicator).
+            return Utils.FormatTrackInfo(track?.FallbackTitle ?? "", context.Indicator);
         }
 
         var values = BuildValues(track, context);
