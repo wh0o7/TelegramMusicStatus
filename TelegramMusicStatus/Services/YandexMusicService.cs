@@ -1,4 +1,3 @@
-using Swan;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Models;
 using Yandex.Music.Api;
@@ -13,7 +12,10 @@ public sealed class YandexMusicService : IYandexMusicService
 {
     private readonly IConfig<MainConfig> _config;
     private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly string _deviceId = Guid.NewGuid().ToString();
+    private DateTime _lastConnectAt = DateTime.MinValue;
 
+    private static readonly TimeSpan ConnectCooldown = TimeSpan.FromSeconds(10);
     private YandexMusicApi? _api;
     private YnisonPlayer? _player;
     private AuthStorage? _storage;
@@ -30,20 +32,31 @@ public sealed class YandexMusicService : IYandexMusicService
         await this._connectLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            // Throttle reconnect storms: a cooldown after every attempt keeps a
+            // flapping connection from re-authenticating in a tight loop.
+            if (IsCoolingDown(this._lastConnectAt, DateTime.UtcNow, ConnectCooldown))
+            {
+                Utils.WriteLine("(Yandex Music) Reconnect skipped (cooldown after a recent attempt).");
+                return;
+            }
+
             this._player?.Dispose();
             this._player = null;
 
             var ym = this._config.Entries.YandexMusicAccount;
             if (ym is null) return;
 
-            this._storage = new AuthStorage { DeviceId = Guid.NewGuid().ToString() };
+            // Stable device identity: reusing one DeviceId across reconnects
+            // avoids registering a "new device" on every recovery.
+            this._storage = new AuthStorage { DeviceId = this._deviceId };
 
             this._api = new YandexMusicApi();
             this._api.User.Authorize(this._storage, ym.Token);
 
             var auth = await this._api.User.GetUserAuthAsync(this._storage).ConfigureAwait(false);
-            Utils.WriteLine($"Getting player...\n Current Yandex user is {auth.Result.Account.Login.ToJson()}");
+            Utils.WriteLine($"Getting player...\n Current Yandex user is {Utils.ToJson(auth.Result.Account.Login)}");
 
+            this._lastConnectAt = DateTime.UtcNow;
             this._player = this._api.Ynison.GetPlayer(this._storage);
             this._player.Connect();
             await Task.Delay(5000).ConfigureAwait(false);
@@ -70,14 +83,14 @@ public sealed class YandexMusicService : IYandexMusicService
         });
     }
 
-    public async Task<(bool IsPlaying, string? Bio)> GetCurrentlyPlayingStatus()
+    public async Task<TrackStatus> GetCurrentlyPlayingStatus()
     {
         try
         {
             if (this._api is null || this._storage is null)
                 await this.EnsurePlayerAsync().ConfigureAwait(false);
             if (this._api is null || this._storage is null)
-                return (false, null);
+                return TrackStatus.Error;
 
             var userAuth = (await this._api.User.GetUserAuthAsync(this._storage).ConfigureAwait(false)).Result.Account;
             if (userAuth is null || this._player is null)
@@ -90,7 +103,7 @@ public sealed class YandexMusicService : IYandexMusicService
             if (this._player is null)
             {
                 Utils.WriteLine("(Yandex Music)  PLAYER IS NULL 2-ND TIME IN A ROW!");
-                return (false, null);
+                return TrackStatus.Error;
             }
 
             var status = this._player.State.PlayerState?.Status;
@@ -101,21 +114,38 @@ public sealed class YandexMusicService : IYandexMusicService
 
             status = this._player.State.PlayerState?.Status;
             var track = this._player.Current;
-            var bio = $"{track.Title} - {string.Join(", ", track.Artists.Select(a => a.Name))}";
+            // Album metadata is optional: its absence (or a model without albums) must not
+            // break the whole poll, so it is resolved defensively inside a local try.
+            string? trackAlbum = null;
+            try
+            {
+                trackAlbum = track.Albums?.FirstOrDefault()?.Title;
+            }
+            catch (Exception)
+            {
+            }
+
+            var trackInfo = new TrackInfo(
+                track.Title,
+                string.Join(", ", track.Artists.Select(a => a.Name)),
+                trackAlbum,
+                track.DurationMs > 0 ? TimeSpan.FromMilliseconds(track.DurationMs) : null,
+                track.Id);
             var now = DateTime.UtcNow;
 
             if (status is null || status.Paused && this._state is not null && this._state.Id == track.Id && now > this._state.EstimatedFinish)
             {
                 await this.EnsurePlayerAsync().ConfigureAwait(false);
                 Utils.WriteLine("(Yandex Music)  STATUS IS NULL 2-ND TIME IN A ROW! " +
-                                $"[STATE]:{this._state?.ToJson() ?? "null"} [TIME_NOW]:{now} [PLAYER_STATE]:{this._player.State.PlayerState?.Status.ToJson()}");
-                return (false, null);
+                                $"[STATE]:{Utils.ToJson(this._state)} [TIME_NOW]:{now} [PLAYER_STATE]:{Utils.ToJson(this._player.State.PlayerState?.Status)}");
+                return TrackStatus.Error;
             }
 
-            if (this._state is not null && this._state.Id == track.Id && now > this._state.FirstSeen && now < this._state.EstimatedFinish) return (true, bio);
+            if (this._state is not null && this._state.Id == track.Id && now > this._state.FirstSeen && now < this._state.EstimatedFinish)
+                return TrackStatus.Playing(trackInfo);
             this._state = new YandexMusicState(status.Paused, track.Id, now, now.AddMilliseconds(track.DurationMs));
 
-            return (true, bio);
+            return TrackStatus.Playing(trackInfo);
         }
         catch (Exception ex)
         {
@@ -129,8 +159,14 @@ public sealed class YandexMusicService : IYandexMusicService
                 Utils.WriteLine($"Yandex Music reconnect after error failed: {reconnectEx.Message}");
             }
 
-            return (false, null);
+            return TrackStatus.Error;
         }
+    }
+
+    /// <summary>Reconnects are skipped while the cooldown after the last attempt is still running.</summary>
+    internal static bool IsCoolingDown(DateTime lastConnectAt, DateTime now, TimeSpan cooldown)
+    {
+        return now - lastConnectAt < cooldown;
     }
 
     private record YandexMusicState(bool IsPaused, string Id, DateTime FirstSeen, DateTime EstimatedFinish);

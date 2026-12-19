@@ -1,7 +1,10 @@
+using System.Text.Json.Nodes;
+using SharedConfig;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Net;
 using TL;
 using WTelegram;
+using JsonArray = System.Text.Json.Nodes.JsonArray;
 using Timer = System.Timers.Timer;
 
 namespace TelegramMusicStatus.Services;
@@ -9,8 +12,28 @@ namespace TelegramMusicStatus.Services;
 public interface ITelegramStatusService
 {
     Task InitializeAsync();
-    Task ChangeUserBio(string? bio);
+
+    /// <summary>
+    ///     Writes the bio. Returns <c>true</c> when the value is confirmed live (including
+    ///     the deduplicated "already set" case), <c>false</c> on any failure. Successful
+    ///     writes raise <see cref="BioChanged" />.
+    /// </summary>
+    Task<bool> ChangeUserBio(string? bio);
+
     Task SetUserDefaultBio();
+
+    /// <summary>Reads the live bio; null means "unknown" (callers must not assume empty.</summary>
+    Task<string?> GetUserBioAsync();
+
+    /// <summary>Telegram user id of the authenticated session (0 before authentication).</summary>
+    long UserId { get; }
+
+    /// <summary>
+    ///     Raised after every successfully applied bio write with the value that is now live;
+    ///     awaited by the writer so persisted state always matches reality.
+    /// </summary>
+    event Func<string?, Task>? BioChanged;
+
     Task Close();
 }
 
@@ -18,21 +41,40 @@ public class TelegramStatusService : ITelegramStatusService
 {
     private readonly Client _telegramClient;
     private readonly IConfig<MainConfig> _config;
-    private readonly List<string> _userDefaultBioList;
+    private readonly AppState _state;
+    private readonly ConfigStore _store;
+    private readonly IBotNotifier? _botNotifier;
     private string? _currentBio;
-    private readonly string? _playingIndicator;
     private readonly Timer _reloginTimer;
-    private bool _isAuthenticating = false;
+
+    private readonly SemaphoreSlim _authSemaphore = new(1, 1);
+
+    /// <summary>Serialises every bio write (auto, manual, default, restore).</summary>
+    private readonly SemaphoreSlim _bioGate = new(1, 1);
+
+    private readonly object _authStateLock = new();
     private DateTime _lastAuthAttempt = DateTime.MinValue;
     private DateTime _authBlockedUntil = DateTime.MinValue;
     private int _authRetryDelayMinutes = 5;
-    private readonly object _authLock = new();
 
-    public TelegramStatusService(IConfig<MainConfig> config)
+    public event Func<string?, Task>? BioChanged;
+
+    public long UserId => this._telegramClient.UserId;
+
+    /// <summary>
+    ///     Late-bound hook (wired by the host to <see cref="RestoreBioService" />): receives
+    ///     the very first bio read, before any write, so the restore original can be captured
+    ///     even when SaveCurrentBio is about to set a default bio.
+    /// </summary>
+    internal Func<string, Task>? InitialBioCapture { get; set; }
+
+    public TelegramStatusService(IConfig<MainConfig> config, AppState state, ConfigStore store,
+        IBotNotifier? botNotifier = null)
     {
         this._config = config;
-        this._playingIndicator = config.Entries.PlayingIndicator;
-        this._userDefaultBioList = this._config.Entries.UserBio?.Where(bio => !string.IsNullOrEmpty(bio)).OfType<string>().ToList() ?? [];
+        this._state = state;
+        this._store = store ?? throw new ArgumentNullException(nameof(store));
+        this._botNotifier = botNotifier;
         this._telegramClient = new Client(this.TelegramConfig);
         var account = this._config.Entries.TelegramAccount;
         if (!string.IsNullOrWhiteSpace(account.MTProxyUrl))
@@ -48,8 +90,15 @@ public class TelegramStatusService : ITelegramStatusService
         }
 
         this._reloginTimer = new Timer(TimeSpan.FromHours(4).TotalMilliseconds);
-        this._reloginTimer.Elapsed += this.OnReloginTimerElapsed;
+        this._reloginTimer.Elapsed += (_, _) => _ = this.RunReloginCheckAsync();
     }
+
+    /// <summary>
+    ///     Default bios are read from the live config on every use so that
+    ///     /reload and config edits are picked up without a restart.
+    /// </summary>
+    private List<string> UserBioList =>
+        this._config.Entries.UserBio?.Where(bio => !string.IsNullOrEmpty(bio)).OfType<string>().ToList() ?? [];
 
     public async Task InitializeAsync()
     {
@@ -58,7 +107,7 @@ public class TelegramStatusService : ITelegramStatusService
         this._reloginTimer.Start();
     }
 
-    private async void OnReloginTimerElapsed(object? sender, System.Timers.ElapsedEventArgs e)
+    private async Task RunReloginCheckAsync()
     {
         try
         {
@@ -72,81 +121,123 @@ public class TelegramStatusService : ITelegramStatusService
 
     private async Task<bool> EnsureAuthenticated(bool reloginOnFailedResume = false)
     {
-        lock (this._authLock)
+        if (!await this._authSemaphore.WaitAsync(0))
         {
-            if (this._isAuthenticating)
-            {
-                Utils.WriteLine("Authentication already in progress, skipping...");
-                return false;
-            }
-
-            if (DateTime.UtcNow < this._authBlockedUntil)
-            {
-                var remaining = this._authBlockedUntil - DateTime.UtcNow;
-                Utils.WriteLine($"Auth blocked until {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC (remaining: {remaining.TotalMinutes:F1} minutes)");
-                return false;
-            }
-
-            var timeSinceLastAttempt = DateTime.UtcNow - this._lastAuthAttempt;
-            if (timeSinceLastAttempt.TotalMinutes < this._authRetryDelayMinutes && this._lastAuthAttempt != DateTime.MinValue)
-            {
-                Utils.WriteLine($"Too soon to retry auth. Next attempt in {this._authRetryDelayMinutes - timeSinceLastAttempt.TotalMinutes:F1} minutes");
-                return true;
-            }
-
-            this._isAuthenticating = true;
+            Utils.WriteLine("Authentication already in progress, skipping...");
+            return false;
         }
 
         try
         {
-            await this._telegramClient.LoginUserIfNeeded(null, reloginOnFailedResume);
-            this._authRetryDelayMinutes = 5;
-            Utils.WriteLine("Successfully authenticated with Telegram");
-            return true;
-        }
-        catch (RpcException ex) when (ex.Code == 420)
-        {
-            var waitSeconds = this.ExtractWaitTime(ex);
-            lock (this._authLock)
+            lock (this._authStateLock)
             {
-                this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
+                if (DateTime.UtcNow < this._authBlockedUntil)
+                {
+                    var remaining = this._authBlockedUntil - DateTime.UtcNow;
+                    this._state.AuthState = $"blocked ~{Math.Ceiling(remaining.TotalMinutes)} min";
+                    Utils.WriteLine(
+                        $"Auth blocked until {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC (remaining: {remaining.TotalMinutes:F1} minutes)");
+                    return false;
+                }
+
+                var timeSinceLastAttempt = DateTime.UtcNow - this._lastAuthAttempt;
+                if (this._lastAuthAttempt != DateTime.MinValue &&
+                    timeSinceLastAttempt.TotalMinutes < this._authRetryDelayMinutes)
+                {
+                    Utils.WriteLine(
+                        $"Too soon to retry auth. Next attempt in {this._authRetryDelayMinutes - timeSinceLastAttempt.TotalMinutes:F1} minutes");
+                    return true;
+                }
             }
-            Utils.WriteLine($"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
-            return false;
-        }
-        catch (RpcException ex) when (ex.Code == 401 && !reloginOnFailedResume &&
-                                       (ex.Message.Contains("AUTH_KEY_UNREGISTERED") ||
-                                        ex.Message.Contains("SESSION_EXPIRED") ||
-                                        ex.Message.Contains("AUTH_KEY_INVALID")))
-        {
-            Utils.WriteLine($"Session expired ({ex.Message}). Attempting full re-login...");
-            return await this.EnsureAuthenticated(reloginOnFailedResume: true);
-        }
-        catch (RpcException ex)
-        {
-            lock (this._authLock)
+
+            var useRelogin = reloginOnFailedResume;
+            while (true)
             {
-                this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                try
+                {
+                    await this._telegramClient.LoginUserIfNeeded(null, useRelogin);
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = 5;
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    this._state.AuthState = "ok";
+                    Utils.WriteLine("Successfully authenticated with Telegram");
+                    return true;
+                }
+                catch (RpcException ex) when (ex.Code == 420)
+                {
+                    var waitSeconds = this.ExtractWaitTime(ex);
+                    lock (this._authStateLock)
+                    {
+                        this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    this._state.AuthState = $"FLOOD_WAIT {waitSeconds}s";
+                    Utils.WriteLine(
+                        $"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
+                    await this.NotifyBotAsync(
+                        $"🚫 Telegram FLOOD_WAIT: blocked for {waitSeconds}s, will retry automatically.");
+                    return false;
+                }
+                catch (RpcException ex) when (ex.Code == 401 && !useRelogin && this.IsSessionError(ex))
+                {
+                    // Retry inline with a full re-login instead of recursing:
+                    // a recursive call used to be rejected by the in-progress guard.
+                    Utils.WriteLine($"Session expired ({ex.Message}). Attempting full re-login...");
+                    useRelogin = true;
+                }
+                catch (RpcException ex)
+                {
+                    this._state.AuthState = $"error (code {ex.Code})";
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine($"Auth RPC error (code {ex.Code}): {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    this._state.AuthState = "error";
+                    lock (this._authStateLock)
+                    {
+                        this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
+                        this._lastAuthAttempt = DateTime.UtcNow;
+                    }
+
+                    Utils.WriteLine($"Auth error: {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
+                    return false;
+                }
             }
-            Utils.WriteLine($"Auth RPC error (code {ex.Code}): {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            lock (this._authLock)
-            {
-                this._authRetryDelayMinutes = Math.Min(this._authRetryDelayMinutes * 2, 60);
-            }
-            Utils.WriteLine($"Auth error: {ex.Message}. Next retry in {this._authRetryDelayMinutes} minutes");
-            return false;
         }
         finally
         {
-            lock (this._authLock)
-            {
-                this._isAuthenticating = false;
-                this._lastAuthAttempt = DateTime.UtcNow;
-            }
+            this._authSemaphore.Release();
+        }
+    }
+
+    private bool IsSessionError(RpcException ex)
+    {
+        return ex.Message.Contains("AUTH_KEY_UNREGISTERED") ||
+               ex.Message.Contains("SESSION_EXPIRED") ||
+               ex.Message.Contains("AUTH_KEY_INVALID");
+    }
+
+    private async Task NotifyBotAsync(string message)
+    {
+        if (this._botNotifier is null) return;
+        try
+        {
+            await this._botNotifier.NotifyAsync(message);
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"Bot notification failed: {ex.Message}");
         }
     }
 
@@ -158,24 +249,45 @@ public class TelegramStatusService : ITelegramStatusService
         return 60;
     }
 
-    public async Task ChangeUserBio(string? bio)
+    public async Task<bool> ChangeUserBio(string? bio)
     {
-        if (bio == this._currentBio) return;
+        // One write at a time: manual /setbio, auto-updates, default bios and restores
+        // take turns instead of interleaving Telegram profile updates.
+        await this._bioGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await this.ChangeUserBioCoreAsync(bio).ConfigureAwait(false);
+        }
+        finally
+        {
+            this._bioGate.Release();
+        }
+    }
+
+    private async Task<bool> ChangeUserBioCoreAsync(string? bio)
+    {
+        if (bio == this._currentBio) return true; // already live — treat as success
 
         try
         {
             await this._telegramClient.Account_UpdateProfile(about: bio);
             this._currentBio = bio;
             Utils.WriteLine("Bio changed to " + bio);
+            await this.RaiseBioChangedAsync(bio).ConfigureAwait(false);
+            return true;
         }
         catch (RpcException ex) when (ex.Code == 420)
         {
             var waitSeconds = this.ExtractWaitTime(ex);
-            lock (this._authLock)
+            lock (this._authStateLock)
             {
                 this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
             }
+
             Utils.WriteLine($"FLOOD_WAIT when updating bio: Blocked for {waitSeconds} seconds. Bio update skipped.");
+            await this.NotifyBotAsync(
+                $"🚫 Telegram FLOOD_WAIT: bio update skipped, blocked for {waitSeconds}s.");
+            return false;
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {
@@ -188,35 +300,55 @@ public class TelegramStatusService : ITelegramStatusService
                     await this._telegramClient.Account_UpdateProfile(about: bio);
                     this._currentBio = bio;
                     Utils.WriteLine("Bio changed to " + bio + " (after re-authentication)");
+                    await this.RaiseBioChangedAsync(bio).ConfigureAwait(false);
+                    return true;
                 }
                 catch (Exception retryEx)
                 {
                     Utils.WriteLine($"Failed to update bio after re-authentication: {retryEx.Message}");
+                    return false;
                 }
             }
-            else
-            {
-                Utils.WriteLine("Could not re-authenticate. Bio update skipped.");
-            }
+
+            Utils.WriteLine("Could not re-authenticate. Bio update skipped.");
+            return false;
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Error updating bio: {ex.Message}. Bio update skipped.");
+            return false;
         }
     }
 
+    private async Task RaiseBioChangedAsync(string? bio)
+    {
+        var handlers = this.BioChanged;
+        if (handlers is null) return;
+        try
+        {
+            await handlers(bio).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"BioChanged handler failed: {ex.Message}");
+        }
+    }
+
+    public Task<string?> GetUserBioAsync() => this.GetCurrentBio();
+
     public async Task SetUserDefaultBio()
     {
-        switch (this._userDefaultBioList.Count)
+        var defaultBios = this.UserBioList;
+        switch (defaultBios.Count)
         {
             case 0:
                 Utils.WriteLine("Bio didn't change to default. No default bio.");
                 return;
             case 1:
-                await this.ChangeUserBio(this._userDefaultBioList[0]);
+                await this.ChangeUserBio(defaultBios[0]);
                 break;
             default:
-                await this.ChangeUserBio(this.GetRandomBio() ?? string.Empty);
+                await this.ChangeUserBio(this.GetRandomBio(defaultBios) ?? string.Empty);
                 break;
         }
     }
@@ -226,16 +358,34 @@ public class TelegramStatusService : ITelegramStatusService
         try
         {
             var status = await this.GetCurrentBio();
-            if (status is null || this._userDefaultBioList.Any(s => s == status)) return;
+            if (status is null) return;
+
+            // Give the restore feature the pre-write bio before anything else touches it.
+            if (this.InitialBioCapture is not null)
+            {
+                try
+                {
+                    await this.InitialBioCapture(status);
+                }
+                catch (Exception captureEx)
+                {
+                    Utils.WriteLine($"Initial bio capture failed: {captureEx.Message}");
+                }
+            }
+
+            if (this.UserBioList.Any(s => s == status)) return;
             this._currentBio = status;
-            if (string.IsNullOrEmpty(status.Trim()) || Utils.IsValidTrackInfoFormat(status, this._playingIndicator))
+            if (string.IsNullOrEmpty(status.Trim()) ||
+                Utils.IsValidTrackInfoFormat(status, this._config.Entries.PlayingIndicator))
             {
                 await this.SetUserDefaultBio();
                 return;
             }
 
-            this._userDefaultBioList.Add(status);
-            await Config<MainConfig>.SaveConfig(this._config.Entries with { UserBio = this._userDefaultBioList.ToArray() });
+            var updatedBios = this.UserBioList.Append(status).ToArray();
+            await this._store.PatchAsync(config =>
+                config["UserBio"] = new JsonArray(updatedBios.Select(b => (JsonNode?)b).ToArray()));
+            Utils.WriteLine($"Current bio saved to config.json UserBio ({updatedBios.Length} entries).");
         }
         catch (Exception ex)
         {
@@ -271,9 +421,9 @@ public class TelegramStatusService : ITelegramStatusService
 
     public Task Close()
     {
-        this._reloginTimer?.Stop();
-        this._reloginTimer?.Dispose();
-        this._telegramClient?.Dispose();
+        this._reloginTimer.Stop();
+        this._reloginTimer.Dispose();
+        this._telegramClient.Dispose();
         return Task.CompletedTask;
     }
 
@@ -297,9 +447,9 @@ public class TelegramStatusService : ITelegramStatusService
         }
     }
 
-    private string? GetRandomBio()
+    private string? GetRandomBio(IReadOnlyList<string> candidates)
     {
-        var filteredList = this._userDefaultBioList.Where(bio => bio != this._currentBio).ToArray();
+        var filteredList = candidates.Where(bio => bio != this._currentBio).ToArray();
         switch (filteredList.Length)
         {
             case 0:

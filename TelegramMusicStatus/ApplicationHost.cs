@@ -1,150 +1,507 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using SharedConfig;
 using TelegramMusicStatus.Config;
 using TelegramMusicStatus.Services;
-using Timer = System.Timers.Timer;
 
 namespace TelegramMusicStatus;
 
 internal sealed class ApplicationHost
 {
-    private Timer? _timer;
+    private readonly CancellationTokenSource _cts = new();
     private IConfig<MainConfig>? _config;
+    private ConfigStore? _configStore;
+    private AppState _state = null!;
     private ITelegramStatusService? _telegramService;
+    private RestoreBioService? _restore;
+    private BioPublisher? _publisher;
     private ISpotifyMusicService? _spotifyService;
     private ILastFmService? _lastFmService;
     private IYandexMusicService? _yandexMusicService;
     private ITasksService? _musicService;
+    private TelegramBotService? _bot;
     private int _interval;
     private int _waitInterval;
     private bool _isWaitMode;
+    private bool _initialized;
+    private bool? _lastNotifyPlaying;
 
     internal async Task RunAsync()
     {
         try
         {
-            var configInstance = new Config<MainConfig>();
+            // Centralised config access: typed load through the same store that all
+            // patches go through (atomic writes, in-process + cross-process locking).
+            var configStore = new ConfigStore("./config.json");
+            this._configStore = configStore;
+            if (!File.Exists(configStore.FilePath))
+                throw new FileNotFoundException(
+                    "Config file 'config.json' not found. Copy config.example.json to config.json and fill in your credentials.",
+                    configStore.FilePath);
+
+            var configDoc = await configStore.ReadAsync();
+            var entries = configDoc.Deserialize<MainConfig>()
+                          ?? throw new InvalidOperationException("config.json is empty or is not a JSON object.");
+
+            var validation = MainConfigValidation.Validate(entries);
+            if (validation.Errors.Count > 0)
+                throw new InvalidOperationException(
+                    "Invalid config.json:\n- " + string.Join("\n- ", validation.Errors));
+            foreach (var warning in validation.Warnings)
+                Utils.WriteLine($"Config warning: {warning}");
+
+            var configInstance = new Config<MainConfig>(entries);
             this._config = configInstance;
+
+            var appState = new AppState(TimeProvider.System);
+            this._state = appState;
+
             var serviceCollection = new ServiceCollection()
+                .AddSingleton(appState)
+                .AddSingleton(configStore)
                 .AddSingleton<IConfig<MainConfig>>(configInstance)
-                .AddSingleton<ITelegramStatusService, TelegramStatusService>();
-            this.AddMusicServiceRegistrations(serviceCollection, configInstance.Entries);
+                .AddSingleton<TelegramStatusService>()
+                .AddSingleton<ITelegramStatusService>(sp => sp.GetRequiredService<TelegramStatusService>())
+                .AddSingleton<RestoreBioService>()
+                .AddSingleton<BioPublisher>();
+            this.AddMusicServiceRegistrations(serviceCollection, entries);
+            if (!string.IsNullOrWhiteSpace(entries.Bot?.Token))
+            {
+                serviceCollection.AddSingleton<TelegramBotService>();
+                serviceCollection.AddSingleton<IBotNotifier>(sp => sp.GetRequiredService<TelegramBotService>());
+            }
+
             var serviceProvider = serviceCollection.BuildServiceProvider(true);
 
             this._telegramService = serviceProvider.GetRequiredService<ITelegramStatusService>();
+            this._restore = serviceProvider.GetRequiredService<RestoreBioService>();
+            this._publisher = serviceProvider.GetRequiredService<BioPublisher>();
+
+            // Capture the original bio before the first write (SaveCurrentBio may set a
+            // default bio during InitializeAsync).
+            if (this._telegramService is TelegramStatusService concreteTelegram)
+                concreteTelegram.InitialBioCapture = this._restore.CaptureFromAsync;
+
             await this._telegramService.InitializeAsync();
+            this._initialized = true;
+            await this._restore.InitializeAsync();
+
             this._spotifyService = serviceProvider.GetService<ISpotifyMusicService>();
             this._lastFmService = serviceProvider.GetService<ILastFmService>();
             this._yandexMusicService = serviceProvider.GetService<IYandexMusicService>();
-
             this._musicService = serviceProvider.GetService<ITasksService>();
-            this._interval = this._config.Entries.Settings.Interval is >= 10 and <= 300
-                ? this._config.Entries.Settings.Interval * 1000
-                : 30000;
-            this._waitInterval = this._config.Entries.Settings.WaitInterval is >= 20 and <= 600
-                ? this._config.Entries.Settings.WaitInterval * 1000
-                : this._interval * 2;
-            this._timer = new Timer(this._interval);
-            this._timer.Elapsed += (_, _) => _ = this.OnTimerElapsedAsync();
-            await this.OnTimerElapsedAsync();
-            this._timer.Start();
-            await Task.Delay(-1);
+
+            this.ApplyIntervalSettings();
+
+            this._bot = serviceProvider.GetService<TelegramBotService>();
+            if (this._bot is not null)
+            {
+                this._bot.Bind(this);
+                await this._bot.StartAsync();
+            }
+
+            while (!this._cts.IsCancellationRequested)
+            {
+                await this.OnTickAsync();
+                if (this._cts.IsCancellationRequested) break;
+
+                var delay = this._state.ManualPause
+                    ? this._interval
+                    : this._isWaitMode ? this._waitInterval : this._interval;
+                this._state.NextCheckAt = DateTime.Now.AddMilliseconds(delay);
+                try
+                {
+                    await Task.Delay(delay, this._cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Error during initialization: {ex.Message}");
             throw;
         }
+        finally
+        {
+            if (this._initialized) await this.ShutdownAsync();
+            this._cts.Dispose();
+        }
     }
 
-    private async Task OnTimerElapsedAsync()
+    /// <summary>
+    ///     First Ctrl+C requests a graceful shutdown; a second one force-quits.
+    /// </summary>
+    internal void OnConsoleCancelKeyPress(object? sender, ConsoleCancelEventArgs? e)
+    {
+        if (this._cts.IsCancellationRequested)
+        {
+            if (e is not null) e.Cancel = false;
+            return;
+        }
+
+        if (e is not null) e.Cancel = true;
+        Utils.WriteLine("Shutdown requested. Press Ctrl+C again to force quit.");
+        this.RequestShutdown();
+    }
+
+    // — Control surface used by the bot —
+
+    /// <summary>
+    ///     Toggles the manual pause. Every transition bumps the publish generation and
+    ///     clears pending delayed publications, so in-flight automatic work is discarded.
+    ///     With RestoreBio.OnPause the original bio is restored right away.
+    /// </summary>
+    internal async Task SetManualPauseAsync(bool paused)
+    {
+        this._state.ManualPause = paused;
+        this._state.BumpGeneration();
+        if (paused) this._state.Debouncer.Clear();
+        Utils.WriteLine(paused ? "Tracking paused (via bot)." : "Tracking resumed (via bot).");
+
+        if (paused && this._restore is not null && (this._config?.Entries.RestoreBio?.OnPause ?? false))
+            await this._restore.TryRestoreAsync(ignoreIdleWindow: true);
+    }
+
+    internal async Task SetBioFromBotAsync(string bio)
+    {
+        // Pause first (generation bump included) so no automatic update can overwrite
+        // the manual bio; the write itself is manual and bypasses the pause gate.
+        this._state.ManualPause = true;
+        this._state.BumpGeneration();
+        this._state.Debouncer.Clear();
+        Utils.WriteLine("Tracking paused (via bot, after /setbio).");
+        if (this._publisher is not null)
+            await this._publisher.PublishManualAsync(bio);
+    }
+
+    internal string GetStatusText()
+    {
+        var entries = this._config?.Entries;
+        var lines = new List<string>
+        {
+            this._state.ManualPause
+                ? "State: ⏸ manual pause (auto-updates off)"
+                : this._state.IsPlaying ? "State: ▶ playing" : "State: ⏸ not playing"
+        };
+
+        if (this._state.IsPlaying)
+            lines.Add($"Track: {this._state.CurrentTrack ?? "unknown"} ({this._state.CurrentSource ?? "?"})");
+        else if (this._state.CurrentTrack is not null)
+            lines.Add($"Last track: {this._state.CurrentTrack} ({this._state.CurrentSource ?? "?"})");
+
+        lines.Add(
+            $"Polling: every {this._interval / 1000}s (wait mode: {this._waitInterval / 1000}s{(this._isWaitMode ? ", active" : "")})");
+        if (!this._state.ManualPause)
+            lines.Add($"Next check: {this._state.NextCheckAt:HH:mm:ss}");
+        lines.Add($"Telegram auth: {this._state.AuthState}");
+
+        if (entries is not null)
+        {
+            var sources = new List<string>();
+            if (entries.SpotifyAccount is not null) sources.Add("Spotify");
+            if (entries.LastFmApi is not null) sources.Add("LastFm");
+            if (entries.YandexMusicAccount is not null) sources.Add("YandexMusic");
+            lines.Add(sources.Count > 0 ? $"Sources: {string.Join(", ", sources)}" : "Sources: none configured");
+
+            if (entries.PublishDelaySeconds > 0)
+                lines.Add($"Publish delay: {entries.PublishDelaySeconds}s");
+            lines.Add(entries.RestoreBio?.Enabled == true
+                ? $"RestoreBio: on (idle window {MainConfigValidation.IdleThresholdSeconds(entries)}s)"
+                : "RestoreBio: off");
+            var templates = entries.BioTemplates;
+            if (templates is not null)
+                lines.Add(
+                    $"Templates: playing={(string.IsNullOrWhiteSpace(templates.Playing) ? "legacy" : "set")}, " +
+                    $"paused={(string.IsNullOrWhiteSpace(templates.Paused) ? "legacy" : "set")}, " +
+                    $"idle={(string.IsNullOrWhiteSpace(templates.Idle) ? "legacy" : "set")}");
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    /// <summary>
+    ///     Safe /reload: read → deserialize → validate → publish an immutable snapshot.
+    ///     On any error the previous settings stay active. Live-applied values (intervals,
+    ///     indicator, templates, owner, restore/delay options) take effect immediately;
+    ///     token/credential changes require a restart (noted in the reply).
+    /// </summary>
+    internal async Task<string> ReloadConfigAsync()
     {
         try
         {
+            var doc = await this._configStore!.ReadAsync();
+            var fresh = doc.Deserialize<MainConfig>()
+                        ?? throw new JsonException("config.json is empty or is not a JSON object.");
+
+            var validation = MainConfigValidation.Validate(fresh);
+            if (validation.Errors.Count > 0)
+                return "Config reload failed (old settings kept):\n- " + string.Join("\n- ", validation.Errors);
+
+            this._config!.Publish(fresh);
+            this.ApplyIntervalSettings();
+
+            var entries = this._config.Entries;
+            var notes = new List<string> { "Config reloaded." };
+            notes.AddRange(validation.Warnings.Select(w => $"Warning: {w}"));
+            notes.Add($"Polling: {this._interval / 1000}s, wait: {this._waitInterval / 1000}s");
+            notes.Add($"Playing indicator: \"{entries.PlayingIndicator ?? "default"}\"");
+            notes.Add($"Deployed mode: {(entries.Settings!.IsDeployed ? "on (no pause prompts)" : "off")}");
+            notes.Add(entries.PublishDelaySeconds > 0
+                ? $"Publish delay: {entries.PublishDelaySeconds}s"
+                : "Publish delay: off (immediate)");
+            notes.Add(entries.RestoreBio?.Enabled == true
+                ? $"RestoreBio: on (idle {MainConfigValidation.IdleThresholdSeconds(entries)}s, " +
+                  $"onPause={entries.RestoreBio.OnPause}, onShutdown={entries.RestoreBio.OnShutdown})"
+                : "RestoreBio: off");
+            notes.Add(string.IsNullOrWhiteSpace(entries.Bot?.Token)
+                ? "Bot: disabled in config (restart the app to enable)."
+                : TelegramBotService.ResolveOwnerUserId(entries.Bot) is null
+                    ? "Bot: running, but management commands are disabled — set Bot.OwnerUserId."
+                    : "Bot: owner changes apply immediately; token changes require a restart.");
+            notes.Add("Spotify/LastFm/Yandex credential changes require an app restart.");
+            return string.Join(Environment.NewLine, notes);
+        }
+        catch (Exception ex)
+        {
+            return $"Config reload failed: {ex.Message}";
+        }
+    }
+
+    internal async Task<string> SetIntervalFromBotAsync(string args)
+    {
+        if (!int.TryParse(args, out var seconds)) return "Usage: /interval <seconds> (10-300).";
+        if (seconds is < 10 or > 300) return "Interval must be between 10 and 300 seconds.";
+
+        try
+        {
+            await this._configStore!.PatchAsync(config =>
+            {
+                if (config["Settings"] is not JsonObject settings)
+                {
+                    settings = new JsonObject();
+                    config["Settings"] = settings;
+                }
+
+                settings["Interval"] = seconds;
+            });
+
+            var fresh = await this._configStore.ReadTypedAsync<MainConfig>();
+            if (fresh is not null)
+            {
+                this._config!.Publish(fresh);
+                this.ApplyIntervalSettings();
+            }
+
+            Utils.WriteLine($"Polling interval changed to {seconds}s (via bot, saved to config.json).");
+            return $"Interval set to {seconds}s and saved to config.json.";
+        }
+        catch (Exception ex)
+        {
+            return $"Failed to set interval: {ex.Message}";
+        }
+    }
+
+    // — Polling loop —
+
+    private async Task OnTickAsync()
+    {
+        try
+        {
+            if (this._state.IsShuttingDown) return;
+            if (this._state.ManualPause) return;
+
             if (this._spotifyService is null && this._lastFmService is null && this._yandexMusicService is null)
             {
                 Utils.WriteLine(
                     "All music sources are disabled. Set SpotifyAccount, LastFmApi, and/or YandexMusicAccount in config.json.");
-                this.OnConsoleCancelKeyPress(null, null);
+                this.RequestShutdown();
                 return;
             }
 
-            var isPlaying = false;
-            if (this._musicService is not null)
-            {
-                try
-                {
-                    isPlaying = this._spotifyService is not null && await this._musicService.SpotifyTask() ||
-                                this._lastFmService is not null && await this._musicService.LastFmTask() ||
-                                this._yandexMusicService is not null && await this._musicService.YandexMusicTask();
-                }
-                catch (Exception ex)
-                {
-                    Utils.WriteLine($"Error in music service task: {ex.Message}");
-                }
-            }
+            // Capture once: a /pause, /setbio, /reload or shutdown during this poll makes
+            // every publication below stale (checked again right before each write).
+            var generation = this._state.Generation;
+
+            var isPlaying = this._musicService is not null && await this._musicService.UpdateStatusAsync();
+            this._state.IsPlaying = isPlaying;
 
             if (isPlaying)
             {
+                this._restore?.NotePlaying();
                 if (this._isWaitMode) await this.DisableWaitMode();
+                await this.NotifyStateAsync(true);
                 return;
             }
 
-            var settings = this._config?.Entries.Settings;
-            if (settings is null || !settings.IsDeployed) await this.PausePrompt();
-            if (!this._isWaitMode) await this.EnableWaitMode();
-            if (this._telegramService is not null && settings is not null && settings.IsDefaultBioOnPause)
+            await this._restore.NoteStoppedSafeAsync();
+
+            var entries = this._config?.Entries;
+            var settings = entries?.Settings;
+            if (settings is null || !settings.IsDeployed)
             {
-                try
+                if (!await this.PausePrompt()) return;
+            }
+
+            if (!this._isWaitMode) await this.EnableWaitMode();
+
+            if (entries is not null && generation == this._state.Generation && !this._state.IsShuttingDown)
+            {
+                var handled = await this.TryIdleRestoreOrTemplateAsync(entries, generation);
+                if (!handled && settings is not null && settings.IsDefaultBioOnPause &&
+                    this._telegramService is not null &&
+                    generation == this._state.Generation && !this._state.IsShuttingDown)
                 {
-                    await this._telegramService.SetUserDefaultBio();
-                }
-                catch (Exception ex)
-                {
-                    Utils.WriteLine($"Error setting default bio: {ex.Message}");
+                    try
+                    {
+                        await this._telegramService.SetUserDefaultBio();
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.WriteLine($"Error setting default bio: {ex.Message}");
+                    }
                 }
             }
+
+            await this.NotifyStateAsync(false);
         }
         catch (Exception ex)
         {
-            Utils.WriteLine($"Error in timer elapsed: {ex.Message}");
+            Utils.WriteLine($"Error in status update: {ex.Message}");
         }
     }
 
-    private Task PausePrompt()
+    /// <summary>
+    ///     Not-playing bio priority (spec): restore after the idle window when enabled
+    ///     (Done/UserModified stops here), otherwise the Paused template inside the window,
+    ///     otherwise the Idle template after the window; returns whether a template handled
+    ///     this tick (so the default-bio fallback must not run).
+    /// </summary>
+    private async Task<bool> TryIdleRestoreOrTemplateAsync(MainConfig entries, int generation)
     {
-        this._timer?.Stop();
+        if (this._restore is not null)
+        {
+            var outcome = await this._restore.TryRestoreAsync();
+            if (outcome is RestoreOutcome.Done or RestoreOutcome.UserModified or RestoreOutcome.AlreadyDone)
+                return true;
+        }
+
+        var indicator = entries.PlayingIndicator ?? Utils.DefaultPlayingIndicator;
+        var original = this._restore?.OriginalBioForTemplate;
+
+        if (entries.BioTemplates?.Paused is { } pausedTemplate && !string.IsNullOrWhiteSpace(pausedTemplate) &&
+            this._state.PausedTrack is not null)
+        {
+            var bio = BioFormatter.Format(pausedTemplate, this._state.PausedTrack,
+                new BioContext(this._state.PausedSource, indicator, original));
+            if (await this._publisher!.PublishAutoAsync(bio, generation))
+                return true;
+        }
+
+        var idleThreshold = TimeSpan.FromSeconds(this._restore?.IdleThresholdSeconds
+                                                   ?? MainConfigValidation.DefaultIdleSeconds);
+        var idle = this._state.Time.GetElapsedTime(this._state.LastPlayingTimestamp);
+        if (entries.BioTemplates?.Idle is { } idleTemplate && !string.IsNullOrWhiteSpace(idleTemplate) &&
+            idle >= idleThreshold)
+        {
+            var bio = BioFormatter.Format(idleTemplate, null, new BioContext(null, indicator, original));
+            if (await this._publisher!.PublishAutoAsync(bio, generation))
+                return true;
+        }
+
+        return false;
+    }
+
+    private async Task NotifyStateAsync(bool isPlaying)
+    {
+        if (this._lastNotifyPlaying == isPlaying) return;
+        this._lastNotifyPlaying = isPlaying;
+
+        if (this._bot is null) return;
+        if (this._config?.Entries.Bot is not { NotifyOnStateChange: true }) return;
+
+        var message = isPlaying
+            ? $"🎵 Playing: {this._state.CurrentTrack ?? "unknown track"} ({this._state.CurrentSource ?? "?"})"
+            : "⏸ Music paused.";
+        await this._bot.NotifyAsync(message);
+    }
+
+    private void ApplyIntervalSettings()
+    {
+        // Validation already warned about out-of-range values; here they only fall back.
+        var settings = this._config!.Entries.Settings
+                       ?? throw new InvalidOperationException("Settings section is missing in config.json.");
+        this._interval = settings.Interval is >= 10 and <= 300 ? settings.Interval * 1000 : 30000;
+        this._waitInterval = settings.WaitInterval is >= 20 and <= 600
+            ? settings.WaitInterval * 1000
+            : this._interval * 2;
+    }
+
+    private Task<bool> PausePrompt()
+    {
         Utils.WriteLine("Music playback has paused. Do you want to continue? Y/N");
         var answer = Console.ReadLine();
         if (answer?.ToUpperInvariant() is "Y")
         {
             Utils.WriteLine("The application continued to run.");
-            this._timer?.Start();
+            return Task.FromResult(true);
         }
-        else this.OnConsoleCancelKeyPress(null, null);
 
-        return Task.CompletedTask;
+        this.RequestShutdown();
+        return Task.FromResult(false);
     }
 
-    internal async void OnConsoleCancelKeyPress(object? sender, ConsoleCancelEventArgs? e)
+    private void RequestShutdown()
     {
         try
         {
-            this._timer?.Stop();
-            if (this._telegramService is not null)
-            {
-                try
-                {
-                    await this._telegramService.SetUserDefaultBio();
-                }
-                catch (Exception ex)
-                {
-                    Utils.WriteLine($"Error setting default bio on exit: {ex.Message}");
-                }
-            }
+            this._cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already shut down.
+        }
+    }
 
-            Utils.WriteLine("Closing the application gracefully...");
+    private async Task ShutdownAsync()
+    {
+        try
+        {
+            // Block all further automatic publications and discard in-flight ones.
+            this._state.IsShuttingDown = true;
+            this._state.BumpGeneration();
+
+            this._bot?.Stop();
             if (this._telegramService is not null)
             {
+                // Priority: RestoreBio (enabled + OnShutdown) replaces the unconditional
+                // default-bio write; Done/UserModified both mean "leave the bio alone".
+                var restoreHandled = false;
+                if (this._restore is not null && this._restore.Enabled &&
+                    (this._config?.Entries.RestoreBio?.OnShutdown ?? false))
+                {
+                    var outcome = await this.TryShutdownRestoreAsync();
+                    restoreHandled = outcome is RestoreOutcome.Done or RestoreOutcome.UserModified
+                        or RestoreOutcome.AlreadyDone;
+                    Utils.WriteLine($"Shutdown bio restore: {outcome}.");
+                }
+
+                if (!restoreHandled)
+                {
+                    try
+                    {
+                        await this._telegramService.SetUserDefaultBio();
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.WriteLine($"Error setting default bio on exit: {ex.Message}");
+                    }
+                }
+
+                Utils.WriteLine("Closing the application gracefully...");
                 try
                 {
                     await this._telegramService.Close();
@@ -159,16 +516,30 @@ internal sealed class ApplicationHost
         {
             Utils.WriteLine($"Error during shutdown: {ex.Message}");
         }
-        finally
+    }
+
+    /// <summary>
+    ///     Shutdown restore with its own limited time budget: the first Ctrl+C never hangs
+    ///     on a slow Telegram call, and a second Ctrl+C still force-quits.
+    /// </summary>
+    private async Task<RestoreOutcome> TryShutdownRestoreAsync()
+    {
+        try
         {
-            Environment.Exit(0);
+            var restoreTask = this._restore!.TryRestoreAsync(ignoreIdleWindow: true);
+            var winner = await Task.WhenAny(restoreTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            return winner == restoreTask ? await restoreTask : RestoreOutcome.NotDue;
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"Shutdown restore failed: {ex.Message}");
+            return RestoreOutcome.Unavailable;
         }
     }
 
     private Task EnableWaitMode()
     {
         this._isWaitMode = true;
-        this._timer!.Interval = this._waitInterval;
         Utils.WriteLine($"Wait mode enabled. Current interval is {this._waitInterval / 1000}s");
         return Task.CompletedTask;
     }
@@ -176,7 +547,6 @@ internal sealed class ApplicationHost
     private Task DisableWaitMode()
     {
         this._isWaitMode = false;
-        this._timer!.Interval = this._interval;
         Utils.WriteLine($"Wait mode disabled. Current interval is {this._interval / 1000}s");
         return Task.CompletedTask;
     }
@@ -186,6 +556,16 @@ internal sealed class ApplicationHost
         if (entries.SpotifyAccount is not null) services.AddSingleton<ISpotifyMusicService, SpotifyMusicService>();
         if (entries.LastFmApi is not null) services.AddSingleton<ILastFmService, LastFmService>();
         if (entries.YandexMusicAccount is not null) services.AddSingleton<IYandexMusicService, YandexMusicService>();
-        if (entries.SpotifyAccount is not null || entries.LastFmApi is not null || entries.YandexMusicAccount is not null) services.AddSingleton<ITasksService, TasksService>();
+        if (entries.SpotifyAccount is not null || entries.LastFmApi is not null || entries.YandexMusicAccount is not null)
+            services.AddSingleton<ITasksService, TasksService>();
+    }
+}
+
+internal static class RestoreHostExtensions
+{
+    /// <summary>Null-safe NoteStopped (host may run without the restore feature wired).</summary>
+    internal static Task NoteStoppedSafeAsync(this RestoreBioService? restore)
+    {
+        return restore is null ? Task.CompletedTask : restore.NoteStoppedAsync();
     }
 }

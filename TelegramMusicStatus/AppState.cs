@@ -1,0 +1,67 @@
+using TelegramMusicStatus.Models;
+using TelegramMusicStatus.Services;
+
+namespace TelegramMusicStatus;
+
+/// <summary>
+///     Shared mutable application state. Also carries the publish generation counter used to
+///     discard stale asynchronous work: every configuration-affecting transition (/pause,
+///     /resume, /setbio, /reload, shutdown) bumps <see cref="Generation" />, and every
+///     automatic bio publication checks that its captured generation is still current right
+///     before writing to Telegram.
+/// </summary>
+public sealed class AppState
+{
+    private int _generation;
+    private volatile bool _shuttingDown;
+
+    public AppState(TimeProvider timeProvider)
+    {
+        this.Time = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
+        this.Debouncer = new PublishDebouncer(timeProvider);
+        this.LastPlayingTimestamp = timeProvider.GetTimestamp();
+    }
+
+    // --- playback -----------------------------------------------------------
+    public string? CurrentTrack { get; set; }
+    public string? CurrentSource { get; set; }
+    public bool IsPlaying { get; set; }
+
+    /// <summary>Track reported by a provider as paused (with track data), if any.</summary>
+    public TrackInfo? PausedTrack { get; set; }
+
+    /// <summary>Source label of <see cref="PausedTrack" />.</summary>
+    public string? PausedSource { get; set; }
+
+    // --- lifecycle ----------------------------------------------------------
+    public bool ManualPause { get; set; }
+    public string AuthState { get; set; } = "Initializing...";
+    public DateTime NextCheckAt { get; set; } = DateTime.Now.AddMinutes(3);
+
+    // --- publish control ----------------------------------------------------
+    public int Generation => Volatile.Read(ref this._generation);
+
+    public void BumpGeneration()
+    {
+        Interlocked.Increment(ref this._generation);
+    }
+
+    /// <summary>Set once at shutdown: blocks all further automatic publications.</summary>
+    public bool IsShuttingDown
+    {
+        get => this._shuttingDown;
+        set => this._shuttingDown = value;
+    }
+
+    // --- timing -------------------------------------------------------------
+    public TimeProvider Time { get; }
+
+    /// <summary>Pending publish gate for the playing path (PublishDelaySeconds).</summary>
+    public PublishDebouncer Debouncer { get; }
+
+    /// <summary>
+    ///     <see cref="TimeProvider" /> timestamp of the most recent tick that saw a playing
+    ///     track; the idle window is measured from this point.
+    /// </summary>
+    public long LastPlayingTimestamp { get; set; }
+}

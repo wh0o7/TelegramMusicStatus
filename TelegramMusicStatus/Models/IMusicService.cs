@@ -1,6 +1,11 @@
-﻿namespace TelegramMusicStatus.Models;
+namespace TelegramMusicStatus.Models;
 
 public interface IMusicService
 {
-    Task<(bool IsPlaying, string? Bio)> GetCurrentlyPlayingStatus();
+    /// <summary>
+    ///     Polls the provider once. Never throws: failures are reported as
+    ///     <see cref="PlayState.Error" /> so callers can distinguish an outage from a
+    ///     confirmed stop.
+    /// </summary>
+    Task<TrackStatus> GetCurrentlyPlayingStatus();
 }
