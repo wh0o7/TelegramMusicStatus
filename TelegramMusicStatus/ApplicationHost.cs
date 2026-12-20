@@ -72,6 +72,7 @@ internal sealed class ApplicationHost
             this.AddMusicServiceRegistrations(serviceCollection, entries);
             if (!string.IsNullOrWhiteSpace(entries.Bot?.Token))
             {
+                serviceCollection.AddSingleton<ILyricsClient, LrcLibLyricsClient>();
                 serviceCollection.AddSingleton<TelegramBotService>();
                 serviceCollection.AddSingleton<IBotNotifier>(sp => sp.GetRequiredService<TelegramBotService>());
             }
@@ -193,6 +194,15 @@ internal sealed class ApplicationHost
         return await this._publisher.PublishManualAsync(bio);
     }
 
+    /// <summary>Snapshot for the bot's <c>/current</c> card (playing → paused → last played).</summary>
+    internal TrackCardSnapshot? GetCurrentTrackSnapshot()
+    {
+        // While paused the poll loop is idle, so IsPlaying is frozen: never claim "now playing".
+        return CurrentTrackCard.SelectSnapshot(this._state.IsPlaying && !this._state.ManualPause,
+            this._state.LastPlayed,
+            this._state.PausedTrack, this._state.PausedSource);
+    }
+
     internal string GetStatusText()
     {
         var entries = this._config?.Entries;
@@ -217,7 +227,7 @@ internal sealed class ApplicationHost
         if (entries is not null)
         {
             var sources = new List<string>();
-            if (entries.SpotifyAccount is not null) sources.Add("Spotify");
+            if (MainConfigValidation.IsSpotifyEnabled(entries)) sources.Add("Spotify");
             if (entries.LastFmApi is not null) sources.Add("LastFm");
             if (entries.YandexMusicAccount is not null) sources.Add("YandexMusic");
             lines.Add(sources.Count > 0 ? $"Sources: {string.Join(", ", sources)}" : "Sources: none configured");
@@ -253,9 +263,7 @@ internal sealed class ApplicationHost
         // One immutable snapshot is now live: bump the generation so every decision made
         // under the previous config (an in-flight poll or publication) is discarded, and
         // refresh the write-mode flag from the fresh entries.
-        this._state.BumpGeneration();
-        this._configStore!.AllowInPlaceFallback = outcome.Entries!.AllowNonAtomicConfigWrites;
-        this.ApplyIntervalSettings();
+        this.OnConfigApplied(outcome.Entries!);
 
         try
         {
@@ -287,6 +295,17 @@ internal sealed class ApplicationHost
         }
     }
 
+    /// <summary>
+    ///     After a validated snapshot went live: discard decisions made under the previous
+    ///     config, refresh the write mode and the polling intervals.
+    /// </summary>
+    private void OnConfigApplied(MainConfig entries)
+    {
+        this._state.BumpGeneration();
+        this._configStore!.AllowInPlaceFallback = entries.AllowNonAtomicConfigWrites;
+        this.ApplyIntervalSettings();
+    }
+
     internal async Task<string> SetIntervalFromBotAsync(string args)
     {
         if (!int.TryParse(args, out var seconds)) return "Usage: /interval <seconds> (10-300).";
@@ -305,15 +324,19 @@ internal sealed class ApplicationHost
                 settings["Interval"] = seconds;
             });
 
-            var fresh = await this._configStore.ReadTypedAsync<MainConfig>();
-            if (fresh is not null)
-            {
-                this._config!.Publish(fresh);
-                this.ApplyIntervalSettings();
-            }
+            // Same validated pipeline as /reload: the file may contain other (hand-made)
+            // edits, which must never go live unvalidated.
+            var outcome = await ConfigReloadPipeline.ApplyAsync(this._configStore, this._config!);
+            if (!outcome.Applied)
+                return $"Interval {seconds}s saved to config.json, but the file has errors, so live " +
+                       "settings were NOT reloaded (old settings kept):\n- " + string.Join("\n- ", outcome.Errors);
 
+            this.OnConfigApplied(outcome.Entries!);
             Utils.WriteLine($"Polling interval changed to {seconds}s (via bot, saved to config.json).");
-            return $"Interval set to {seconds}s and saved to config.json.";
+            var reply = $"Interval set to {seconds}s and saved to config.json (config re-validated and reloaded).";
+            return outcome.Warnings.Count == 0
+                ? reply
+                : reply + "\n" + string.Join("\n", outcome.Warnings.Select(w => $"Warning: {w}"));
         }
         catch (Exception ex)
         {
@@ -371,7 +394,9 @@ internal sealed class ApplicationHost
 
             var entries = this._config?.Entries;
             var settings = entries?.Settings;
-            if (settings is null || !settings.IsDeployed)
+            // The interactive prompt follows a confirmed stop only: an outage is not a pause,
+            // and any answer but Y would shut the app down.
+            if (poll.AnyConfirmed && (settings is null || !settings.IsDeployed))
             {
                 if (!await this.PausePrompt()) return;
             }
@@ -415,7 +440,7 @@ internal sealed class ApplicationHost
     {
         if (this._restore is not null)
         {
-            var outcome = await this._restore.TryRestoreAsync();
+            var outcome = await this._restore.TryRestoreAsync(expectedGeneration: generation);
             if (outcome is RestoreOutcome.Done or RestoreOutcome.UserModified or RestoreOutcome.AlreadyDone)
                 return true;
         }
@@ -428,7 +453,7 @@ internal sealed class ApplicationHost
         {
             var bio = BioFormatter.Format(pausedTemplate, this._state.PausedTrack,
                 new BioContext(this._state.PausedSource, indicator, original));
-            if (await this._publisher!.PublishAutoAsync(bio, generation) == BioPublishResult.Updated)
+            if (IsTemplateHandled(await this._publisher!.PublishAutoAsync(bio, generation)))
                 return true;
         }
 
@@ -439,11 +464,21 @@ internal sealed class ApplicationHost
             idle >= idleThreshold)
         {
             var bio = BioFormatter.Format(idleTemplate, null, new BioContext(null, indicator, original));
-            if (await this._publisher!.PublishAutoAsync(bio, generation) == BioPublishResult.Updated)
+            if (IsTemplateHandled(await this._publisher!.PublishAutoAsync(bio, generation)))
                 return true;
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     A template result that must stop the default-bio fallback: written, already in place
+    ///     (Unchanged — otherwise the default bio and the template would alternate every tick),
+    ///     rate-limited or superseded. Only a real failure falls through to the default bio.
+    /// </summary>
+    internal static bool IsTemplateHandled(BioPublishResult result)
+    {
+        return result != BioPublishResult.Failed;
     }
 
     private async Task NotifyStateAsync(bool isPlaying)
@@ -514,10 +549,14 @@ internal sealed class ApplicationHost
                 if (this._restore is not null && this._restore.Enabled &&
                     (this._config?.Entries.RestoreBio?.OnShutdown ?? false))
                 {
-                    var outcome = await this.TryShutdownRestoreAsync();
-                    restoreHandled = outcome is RestoreOutcome.Done or RestoreOutcome.UserModified
+                    var (outcome, timedOut) = await this.TryShutdownRestoreAsync();
+                    // A restore still in flight may land after the budget: queuing the default
+                    // bio behind it would overwrite the original it is about to restore.
+                    restoreHandled = timedOut || outcome is RestoreOutcome.Done or RestoreOutcome.UserModified
                         or RestoreOutcome.AlreadyDone;
-                    Utils.WriteLine($"Shutdown bio restore: {outcome}.");
+                    Utils.WriteLine(timedOut
+                        ? "Shutdown bio restore did not settle within 5s — default bio skipped."
+                        : $"Shutdown bio restore: {outcome}.");
                 }
 
                 if (!restoreHandled)
@@ -559,18 +598,18 @@ internal sealed class ApplicationHost
     ///     Shutdown restore with its own limited time budget: the first Ctrl+C never hangs
     ///     on a slow Telegram call, and a second Ctrl+C still force-quits.
     /// </summary>
-    private async Task<RestoreOutcome> TryShutdownRestoreAsync()
+    private async Task<(RestoreOutcome Outcome, bool TimedOut)> TryShutdownRestoreAsync()
     {
         try
         {
             var restoreTask = this._restore!.TryRestoreAsync(ignoreIdleWindow: true);
             var winner = await Task.WhenAny(restoreTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            return winner == restoreTask ? await restoreTask : RestoreOutcome.NotDue;
+            return winner == restoreTask ? (await restoreTask, false) : (RestoreOutcome.NotDue, true);
         }
         catch (Exception ex)
         {
             Utils.WriteLine($"Shutdown restore failed: {ex.Message}");
-            return RestoreOutcome.Unavailable;
+            return (RestoreOutcome.Unavailable, false);
         }
     }
 
@@ -590,10 +629,11 @@ internal sealed class ApplicationHost
 
     private void AddMusicServiceRegistrations(IServiceCollection services, MainConfig entries)
     {
-        if (entries.SpotifyAccount is not null) services.AddSingleton<ISpotifyMusicService, SpotifyMusicService>();
+        var spotify = MainConfigValidation.IsSpotifyEnabled(entries);
+        if (spotify) services.AddSingleton<ISpotifyMusicService, SpotifyMusicService>();
         if (entries.LastFmApi is not null) services.AddSingleton<ILastFmService, LastFmService>();
         if (entries.YandexMusicAccount is not null) services.AddSingleton<IYandexMusicService, YandexMusicService>();
-        if (entries.SpotifyAccount is not null || entries.LastFmApi is not null || entries.YandexMusicAccount is not null)
+        if (spotify || entries.LastFmApi is not null || entries.YandexMusicAccount is not null)
             services.AddSingleton<ITasksService, TasksService>();
     }
 }

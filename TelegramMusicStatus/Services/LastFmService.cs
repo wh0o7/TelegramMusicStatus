@@ -76,6 +76,7 @@ public class LastFmService : ILastFmService
             track.Artist?.Name,
             track.Album?.Name,
             durationMs > 0 ? TimeSpan.FromMilliseconds(durationMs) : null,
-            string.IsNullOrWhiteSpace(track.MBID) ? null : track.MBID);
+            string.IsNullOrWhiteSpace(track.MBID) ? null : track.MBID,
+            string.IsNullOrWhiteSpace(track.Url) ? null : track.Url);
     }
 }

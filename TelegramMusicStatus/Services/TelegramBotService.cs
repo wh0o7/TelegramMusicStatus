@@ -2,6 +2,7 @@ using Telegram.Bot;
 using Telegram.Bot.Extensions;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types.Enums;
 using TelegramMusicStatus.Config;
 
@@ -18,7 +19,7 @@ public interface IBotNotifier
 
 /// <summary>
 ///     Optional control bot (separate bot token, Bot API over direct HTTPS).
-///     Commands: /status /pause /resume /setbio /reload /interval /help.
+///     Commands: /status /current /pause /resume /setbio /reload /interval /help.
 ///     The owner is the explicit <c>Bot.OwnerUserId</c> (legacy: <c>Bot.ChatId</c>) —
 ///     there is no auto-binding: an unconfigured owner means commands stay disabled while
 ///     the rest of the application keeps running.
@@ -28,6 +29,7 @@ internal sealed class TelegramBotService : IBotNotifier
     private const string HelpText = """
         Commands:
         /status - current tracking state
+        /current - current track card with buttons (link, info, lyrics text, lyrics search)
         /pause - stop updating the bio
         /resume - resume updating the bio
         /setbio <text> - set the bio manually (pauses auto-updates)
@@ -40,15 +42,31 @@ internal sealed class TelegramBotService : IBotNotifier
     private readonly CancellationTokenSource _cts = new();
     private readonly List<string> _pendingNotifications = [];
     private readonly object _pendingLock = new();
+    private readonly TrackCardCache _cards = new();
+    private readonly ILyricsClient? _lyrics;
+
+    /// <summary>Command menu shown by Telegram clients (registered best-effort at startup).</summary>
+    private static readonly BotCommand[] MenuCommands =
+    [
+        new() { Command = "current", Description = "Current track: link, info, lyrics" },
+        new() { Command = "status", Description = "Tracking state" },
+        new() { Command = "pause", Description = "Stop updating the bio" },
+        new() { Command = "resume", Description = "Resume updating the bio" },
+        new() { Command = "setbio", Description = "Set the bio manually" },
+        new() { Command = "reload", Description = "Reload config.json" },
+        new() { Command = "interval", Description = "Set polling interval (seconds)" },
+        new() { Command = "help", Description = "Command list" }
+    ];
 
     private TelegramBotClient? _bot;
     private string? _botUsername;
     private ApplicationHost? _host;
     private bool _missingOwnerLogged;
 
-    public TelegramBotService(IConfig<MainConfig> config)
+    public TelegramBotService(IConfig<MainConfig> config, ILyricsClient? lyrics = null)
     {
         this._config = config;
+        this._lyrics = lyrics;
     }
 
     /// <summary>
@@ -120,6 +138,19 @@ internal sealed class TelegramBotService : IBotNotifier
             await this._bot.DropPendingUpdates();
             this._bot.OnError += this.OnError;
             this._bot.OnMessage += this.OnMessage;
+            this._bot.OnUpdate += this.OnUpdate;
+
+            try
+            {
+                // Menu for the owner's chat only: other users have no commands to see.
+                var menuOwner = ResolveOwnerUserId(this._config.Entries.Bot);
+                if (menuOwner is not null)
+                    await this._bot.SetMyCommands(MenuCommands, BotCommandScope.Chat(menuOwner.Value));
+            }
+            catch (Exception ex)
+            {
+                Utils.WriteLine($"Telegram bot: command menu not registered ({ex.Message}).");
+            }
 
             var owner = ResolveOwnerUserId(this._config.Entries.Bot);
             Utils.WriteLine(owner is null
@@ -142,6 +173,7 @@ internal sealed class TelegramBotService : IBotNotifier
         {
             this._bot.OnError -= this.OnError;
             this._bot.OnMessage -= this.OnMessage;
+            this._bot.OnUpdate -= this.OnUpdate;
         }
 
         try
@@ -186,6 +218,8 @@ internal sealed class TelegramBotService : IBotNotifier
     {
         try
         {
+            // Editing an old "/setbio x" must not run it again.
+            if (type != UpdateType.Message) return;
             if (msg.Text is not { } text) return;
 
             // Private chat with a real sender only; no sender → nothing to authorize.
@@ -220,6 +254,9 @@ internal sealed class TelegramBotService : IBotNotifier
                     break;
                 case "/status":
                     await this.ReplyAsync(owner.Value, this._host.GetStatusText());
+                    break;
+                case "/current":
+                    await this.SendTrackCardAsync(owner.Value);
                     break;
                 case "/pause":
                     await this._host.SetManualPauseAsync(true);
@@ -265,6 +302,134 @@ internal sealed class TelegramBotService : IBotNotifier
         {
             Utils.WriteLine($"Telegram bot: failed to handle update: {ex.Message}");
         }
+    }
+
+    private async Task SendTrackCardAsync(long chatId)
+    {
+        if (this._bot is null || this._host is null) return;
+        var snapshot = this._host.GetCurrentTrackSnapshot();
+        if (snapshot is null)
+        {
+            await this._bot.SendMessage(chatId, "No track has been seen yet — nothing to show.");
+            return;
+        }
+
+        var cardId = this._cards.Add(snapshot);
+        await this._bot.SendMessage(chatId, CurrentTrackCard.FormatSummary(snapshot),
+            replyMarkup: CurrentTrackCard.BuildKeyboard(cardId));
+    }
+
+    /// <summary>Non-message updates: only the <c>/current</c> card buttons are handled.</summary>
+    private async Task OnUpdate(Update update)
+    {
+        if (update.CallbackQuery is not { } query) return;
+        try
+        {
+            await this.HandleCardButtonAsync(query);
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"Telegram bot: failed to handle button: {ex.Message}");
+        }
+    }
+
+    private async Task HandleCardButtonAsync(CallbackQuery query)
+    {
+        if (this._bot is null || this._host is null) return;
+
+        // Same rule as commands: only the configured owner, only in the private chat.
+        var owner = ResolveOwnerUserId(this._config.Entries.Bot);
+        var message = query.Message;
+        if (message is null || !IsAuthorizedForCommands(owner, query.From.Id, message.Chat.Type))
+        {
+            // Stop the client's spinner; nothing is revealed or done for anyone else.
+            await this._bot.AnswerCallbackQuery(query.Id);
+            return;
+        }
+
+        if (!CurrentTrackCard.TryParseCallbackData(query.Data, out var action, out var cardId))
+        {
+            await this._bot.AnswerCallbackQuery(query.Id);
+            return;
+        }
+
+        if (!this._cards.TryGet(cardId, out var snapshot))
+        {
+            await this._bot.AnswerCallbackQuery(query.Id, "This card has expired — send /current again.");
+            return;
+        }
+
+        if (action == TrackCardAction.Refresh)
+        {
+            var fresh = this._host.GetCurrentTrackSnapshot();
+            if (fresh is null)
+            {
+                await this._bot.AnswerCallbackQuery(query.Id, "Nothing to refresh.");
+                return;
+            }
+
+            try
+            {
+                await this._bot.EditMessageText(message.Chat.Id, message.MessageId,
+                    CurrentTrackCard.FormatSummary(fresh), replyMarkup: CurrentTrackCard.BuildKeyboard(cardId));
+                // The buttons follow the card only once the card really shows the new track.
+                this._cards.TryReplace(cardId, fresh);
+                await this._bot.AnswerCallbackQuery(query.Id, "Updated.");
+            }
+            catch (ApiRequestException ex) when (ex.Message.Contains("not modified",
+                                                     StringComparison.OrdinalIgnoreCase))
+            {
+                await this._bot.AnswerCallbackQuery(query.Id, "Already up to date.");
+            }
+            catch (ApiRequestException ex)
+            {
+                // E.g. the message is too old to edit: keep the old snapshot, tell the user.
+                Utils.WriteLine($"Telegram bot: card refresh failed: {ex.Message}");
+                await this._bot.AnswerCallbackQuery(query.Id, "Could not update this card — send /current again.");
+            }
+
+            return;
+        }
+
+        if (action == TrackCardAction.Lyrics && this._lyrics is not null)
+        {
+            // The lookup is a network call: answer the button first (Telegram expects a
+            // quick answer), then send the text when it arrives.
+            await this._bot.AnswerCallbackQuery(query.Id, "Looking up the lyrics…");
+            LyricsResult result;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                result = await this._lyrics.GetLyricsAsync(snapshot.Track, timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                result = LyricsResult.Failed;
+            }
+
+            foreach (var part in CurrentTrackCard.FormatLyricsText(snapshot, result))
+                await this.ReplyToCardAsync(message, part, linkPreview: false);
+            return;
+        }
+
+        // Stop the client's progress spinner first, then answer under the card.
+        await this._bot.AnswerCallbackQuery(query.Id);
+        var text = action switch
+        {
+            TrackCardAction.Link => CurrentTrackCard.FormatLink(snapshot),
+            TrackCardAction.Info => CurrentTrackCard.FormatInfo(snapshot),
+            _ => CurrentTrackCard.FormatLyricsSearch(snapshot)
+        };
+        await this.ReplyToCardAsync(message, text, linkPreview: true);
+    }
+
+    private Task ReplyToCardAsync(Message card, string text, bool linkPreview)
+    {
+        return this._bot is null
+            ? Task.CompletedTask
+            : this._bot.SendMessage(card.Chat.Id, text,
+                linkPreviewOptions: new LinkPreviewOptions { IsDisabled = !linkPreview },
+                replyParameters: new ReplyParameters { MessageId = card.MessageId, AllowSendingWithoutReply = true });
     }
 
     private Task ReplyAsync(long chatId, string text)

@@ -6,7 +6,8 @@ public sealed record TrackInfo(
     string? Artist,
     string? Album = null,
     TimeSpan? Duration = null,
-    string? ProviderId = null)
+    string? ProviderId = null,
+    string? Url = null)
 {
     /// <summary>Legacy <c>Artist - Title</c> text used for notifications and the legacy template.</summary>
     public string FallbackTitle
@@ -22,7 +23,7 @@ public sealed record TrackInfo(
     }
 
     /// <summary>
-    ///     Stable key for change detection: the provider id when available, otherwise a
+    ///     Stable key for change detection (the public <see cref="Url" /> is deliberately not part of it): the provider id when available, otherwise a
     ///     normalised metadata combination. Never the formatted bio, so cosmetic template
     ///     changes do not count as a track change.
     /// </summary>

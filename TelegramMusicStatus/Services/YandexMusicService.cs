@@ -117,9 +117,12 @@ public sealed class YandexMusicService : IYandexMusicService
             // Album metadata is optional: its absence (or a model without albums) must not
             // break the whole poll, so it is resolved defensively inside a local try.
             string? trackAlbum = null;
+            string? trackAlbumId = null;
             try
             {
-                trackAlbum = track.Albums?.FirstOrDefault()?.Title;
+                var album = track.Albums?.FirstOrDefault();
+                trackAlbum = album?.Title;
+                trackAlbumId = album?.Id;
             }
             catch (Exception)
             {
@@ -130,15 +133,25 @@ public sealed class YandexMusicService : IYandexMusicService
                 string.Join(", ", track.Artists.Select(a => a.Name)),
                 trackAlbum,
                 track.DurationMs > 0 ? TimeSpan.FromMilliseconds(track.DurationMs) : null,
-                track.Id);
+                track.Id,
+                BuildTrackUrl(track.Id, trackAlbumId));
             var now = DateTime.UtcNow;
 
-            if (status is null || status.Paused && this._state is not null && this._state.Id == track.Id && now > this._state.EstimatedFinish)
+            if (status is null)
             {
                 await this.EnsurePlayerAsync().ConfigureAwait(false);
                 Utils.WriteLine("(Yandex Music)  STATUS IS NULL 2-ND TIME IN A ROW! " +
-                                $"[STATE]:{Utils.ToJson(this._state)} [TIME_NOW]:{now} [PLAYER_STATE]:{Utils.ToJson(this._player.State.PlayerState?.Status)}");
-                return TrackStatus.Error;
+                                $"[STATE]:{Utils.ToJson(this._state)} [TIME_NOW]:{now}");
+                return TrackStatus.Error; // no player state at all: unknown, not a stop
+            }
+
+            if (IsPausedPastEnd(status.Paused, this._state?.Id, this._state?.EstimatedFinish, track.Id, now))
+            {
+                // The player explicitly reports "paused" and the track's expected end has
+                // passed: a provider-confirmed pause (the pre-refactor code treated this as
+                // "not playing"). Reporting it as an error would block every confirmed stop.
+                await this.EnsurePlayerAsync().ConfigureAwait(false);
+                return TrackStatus.Paused(trackInfo);
             }
 
             if (this._state is not null && this._state.Id == track.Id && now > this._state.FirstSeen && now < this._state.EstimatedFinish)
@@ -161,6 +174,39 @@ public sealed class YandexMusicService : IYandexMusicService
 
             return TrackStatus.Error;
         }
+    }
+
+    /// <summary>
+    ///     Yandex Music keeps reporting a paused track as playing until its estimated end
+    ///     (Ynison's pause flag flickers during track changes); only "paused" on the same
+    ///     track past that end is taken as a real pause.
+    /// </summary>
+    internal static bool IsPausedPastEnd(bool paused, string? stateTrackId, DateTime? estimatedFinish,
+        string? trackId, DateTime now)
+    {
+        return paused && stateTrackId is not null && stateTrackId == trackId &&
+               estimatedFinish is { } finish && now > finish;
+    }
+
+    /// <summary>
+    ///     Public web link of a Yandex Music track: the album-scoped form when the album is
+    ///     known, otherwise the short <c>/track/{id}</c> form. Null without a track id.
+    /// </summary>
+    internal static string? BuildTrackUrl(string? trackId, string? albumId)
+    {
+        if (string.IsNullOrWhiteSpace(trackId)) return null;
+        // Some Yandex payloads carry the combined "trackId:albumId" form.
+        var colon = trackId.IndexOf(':');
+        if (colon > 0)
+        {
+            if (string.IsNullOrWhiteSpace(albumId)) albumId = trackId[(colon + 1)..];
+            trackId = trackId[..colon];
+        }
+
+        var track = Uri.EscapeDataString(trackId.Trim());
+        return string.IsNullOrWhiteSpace(albumId)
+            ? $"https://music.yandex.ru/track/{track}"
+            : $"https://music.yandex.ru/album/{Uri.EscapeDataString(albumId.Trim())}/track/{track}";
     }
 
     /// <summary>Reconnects are skipped while the cooldown after the last attempt is still running.</summary>

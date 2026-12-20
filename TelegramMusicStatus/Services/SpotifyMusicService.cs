@@ -96,19 +96,31 @@ public class SpotifyMusicService : ISpotifyMusicService
                 string.Join(", ", fullTrack.Artists.Select(a => a.Name)),
                 fullTrack.Album?.Name,
                 fullTrack.DurationMs > 0 ? TimeSpan.FromMilliseconds(fullTrack.DurationMs) : null,
-                fullTrack.Id),
+                fullTrack.Id,
+                SpotifyUrl(fullTrack.ExternalUrls)),
             FullEpisode fullEpisode => new TrackInfo(
                 fullEpisode.Name,
                 fullEpisode.Show.Name,
                 null,
                 fullEpisode.DurationMs > 0 ? TimeSpan.FromMilliseconds(fullEpisode.DurationMs) : null,
-                fullEpisode.Id),
+                fullEpisode.Id,
+                SpotifyUrl(fullEpisode.ExternalUrls)),
             _ => null
         };
 
         if (track is null)
-            return TrackStatus.Nothing;
+            // An ad or an unsupported item while the player runs is not a confirmed stop.
+            return currentlyPlaying.IsPlaying ? TrackStatus.Error : TrackStatus.Nothing;
 
         return currentlyPlaying.IsPlaying ? TrackStatus.Playing(track) : TrackStatus.Paused(track);
+    }
+
+    /// <summary>Public open.spotify.com link from the item's external URLs, if present.</summary>
+    internal static string? SpotifyUrl(IReadOnlyDictionary<string, string>? externalUrls)
+    {
+        return externalUrls is not null && externalUrls.TryGetValue("spotify", out var url) &&
+               !string.IsNullOrWhiteSpace(url)
+            ? url
+            : null;
     }
 }

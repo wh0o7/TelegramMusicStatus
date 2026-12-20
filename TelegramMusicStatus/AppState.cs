@@ -14,6 +14,7 @@ public sealed class AppState
 {
     private int _generation;
     private volatile bool _shuttingDown;
+    private PlayedTrack? _lastPlayed;
 
     public AppState(TimeProvider timeProvider)
     {
@@ -26,6 +27,16 @@ public sealed class AppState
     public string? CurrentTrack { get; set; }
     public string? CurrentSource { get; set; }
     public bool IsPlaying { get; set; }
+
+    /// <summary>
+    ///     Last track a provider reported as playing, with its source — one immutable
+    ///     reference so readers on the bot thread never see a torn track/source pair.
+    /// </summary>
+    public PlayedTrack? LastPlayed
+    {
+        get => Volatile.Read(ref this._lastPlayed);
+        set => Volatile.Write(ref this._lastPlayed, value);
+    }
 
     /// <summary>Track reported by a provider as paused (with track data), if any.</summary>
     public TrackInfo? PausedTrack { get; set; }
@@ -65,3 +76,6 @@ public sealed class AppState
     /// </summary>
     public long LastPlayingTimestamp { get; set; }
 }
+
+/// <summary>A track together with the label of the source that reported it.</summary>
+public sealed record PlayedTrack(TrackInfo Track, string Source);

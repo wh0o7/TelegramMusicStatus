@@ -100,7 +100,9 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
 
 - `Bot` 🤖: optional control bot — see **Control Bot** below. The owner is the **explicit `OwnerUserId`** (your Telegram user id).
 
-- `PublishDelaySeconds` ⏱️: delay before a newly detected track is published (default `0` = immediately). The track must stay detected for the whole delay; a track change restarts the timer, a confirmed stop or `/pause` cancels it. Provider errors are **not** treated as a stop — but they do **re-confirm** the delay: after an outage the same track starts its window from scratch, so a stale track is never published just because time passed.
+- `PublishDelaySeconds` ⏱️: delay before a newly detected track is published (default `0` = immediately). The track must stay detected for the whole delay; a track change restarts the timer, a confirmed stop or `/pause` cancels it. Provider errors are **not** treated as a stop — but they do **re-confirm** the delay: after an outage (no source reported playing) the same track starts its window from scratch, so a stale track is never published just because time passed. An error from one source while another source keeps reporting the track does not reset the window.
+
+  **Stop detection with several sources:** a stop is confirmed only when no healthy source failed. A source that keeps failing for at least 5 polls **and** the idle window (`RestoreBio.AfterIdleSeconds`, default 300 s) — expired token, revoked access — is treated as unhealthy and no longer blocks the stop the other sources confirm; it counts again as soon as it answers. Shorter outages and ad breaks stay "unknown". If every source fails, nothing is ever treated as a stop.
 
 - `AllowNonAtomicConfigWrites` 🔓: **default `false`**. When the atomic config replace (temp file + rename) fails — typical for single-file Docker bind mounts — the original `config.json` is left untouched and the error explains the migration. Set `true` only to restore the legacy in-place overwrite (a concurrent writer may then lose its change). The app never guesses this from the environment; you choose it explicitly.
 
@@ -133,14 +135,17 @@ Add to `config.json`:
 | Command | Action |
 | --- | --- |
 | `/status` | current state, track, polling interval, publish delay, RestoreBio/templates, Telegram auth |
+| `/current` | track card with buttons: 🔗 **Link** (Spotify / Last.fm / Yandex Music page), ℹ️ **Info** (title, artist, album, duration, source), 📝 **Lyrics** (the lyrics text itself), 🔎 **Lyrics search** (Genius search link), 🔄 **Refresh** |
 | `/pause` | stop bio updates, drop pending delayed publications; with `RestoreBio.OnPause` restores the original bio |
 | `/resume` | resume updates (a fresh generation — no stale publications from before the pause) |
 | `/setbio <text>` | set the bio manually (auto-updates pause until `/resume`; never overwritten by auto-updates) |
 | `/reload` | safe re-read of `config.json`: validate → apply live settings → report; on errors the old settings stay |
-| `/interval <seconds>` | set the polling interval 10–300 (saved to config) |
+| `/interval <seconds>` | set the polling interval 10–300 (saved to config, then applied through the same validation as `/reload`) |
 | `/help` | command list |
 
-The bot also notifies the owner about Telegram `FLOOD_WAIT`.
+The bot also notifies the owner about Telegram `FLOOD_WAIT`. At startup the command menu is registered for the owner's chat; editing an already sent command message does not run it again.
+
+**`/current` details.** The card shows the playing track, otherwise the paused one, otherwise the last played one. Buttons act on the track **shown on the card** (not on whatever plays when you press them); 🔄 Refresh updates the card in place. The bot remembers the 32 most recent cards in memory — a button on an older card (or after a restart) answers "card expired, send /current again". Links come from the provider's own metadata; when a provider gives none, the bot says so. 📝 **Lyrics** sends the lyrics text from [LRCLIB](https://lrclib.net) — a free, open lyrics database that needs **no API key or token**. Only the track's title, artist, album and duration are sent to lrclib.net, and only when you press the button. The bot first asks for an exact match (title + artist + album + duration), then falls back to a strict search (same title and artist, duration within 3 s) — it would rather say "not found" than show another song's lyrics. Long lyrics are split into at most 3 messages; instrumentals are reported as such; found lyrics are cached per track (up to 32), so pressing again sends no new request, while "not found" is retried next time. When nothing is found or LRCLIB is unreachable, the reply includes the Genius search link. 🔎 **Lyrics search** always gives just that link. Buttons follow the same owner-only / private-chat rule as the commands.
 
 > **Note:** the bot uses the Bot API over direct HTTPS. `MTProxyUrl`/`Socks5` apply to your user session only.
 
@@ -179,7 +184,8 @@ Optional, **off by default**. When enabled, the app captures your current bio on
 
 - **After `AfterIdleSeconds`** of no playback (default 300 s), **on `/pause`** (`OnPause`, default true) and **on clean shutdown** (`OnShutdown`, default true — a second Ctrl+C still force-quits).
 - **Strict guard:** the restore only happens while the live bio still equals the last value the app set. If you edited the bio yourself, the app leaves it alone (and stops trying until playback resumes).
-- Bounded attempts (3 **real failed writes** per playing episode, retried on the next poll): a superseded attempt (a newer command won) or a rate-limited one (no request went out) does **not** consume the budget. `FLOOD_WAIT` never triggers per-tick requests, and the shutdown restore has its own 5-second budget.
+- Bounded attempts (3 **real failed writes** per playing episode, retried on the next poll): a superseded attempt (a newer command won) or a rate-limited one (no request went out) does **not** consume the budget. `FLOOD_WAIT` never triggers per-tick requests (neither writes nor the guard read), and the shutdown restore has its own 5-second budget; if it has not finished by then, the default bio is not written over it.
+- If Telegram is not logged in yet at startup (`FLOOD_WAIT`, no network), the original is captured after login instead of being skipped for the whole session (up to 3 failed reads are retried); the state file is loaded only once the account id is known. If the app has already written a status by the time it can read the bio, that bio is **not** taken as the original — restore then stays off for the session rather than restoring a stale status.
 - State lives in a small **`bio-state.json`** next to the executable (`AccountId`, `OriginalBio`, `LastSet`, `LastPlayingAt` — no secrets, not committed, excluded from Docker images) and is bound to your Telegram account id: a state file from another account is ignored, never overwritten. Delete it to re-baseline.
 - After a crash, the next start restores the original automatically when the guard passes.
 
