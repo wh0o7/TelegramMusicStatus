@@ -91,6 +91,9 @@ public static class MainConfigValidation
                     "Bot.OwnerUserId is invalid (must be a positive Telegram user id) — management commands are disabled.");
         }
 
+        if (config.Bot is not null && !Services.BotText.IsKnown(config.Bot.Language))
+            warnings.Add($"Bot.Language \"{config.Bot.Language}\" is not supported (use \"en\" or \"ru\") — using English.");
+
         // --- intervals: warn + apply safe fallback (never crash) --------------
         // Interval/WaitInterval are whole seconds; allowed ranges match ApplicationHost.
         if (config.Settings is not null)

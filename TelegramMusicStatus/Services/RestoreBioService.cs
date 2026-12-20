@@ -274,7 +274,7 @@ public sealed class RestoreBioService
             return;
         }
 
-        if (Utils.IsValidTrackInfoFormat(live, this._config.Entries.PlayingIndicator))
+        if (AppStatusDetector.LooksLikeAppStatus(live, this._config.Entries))
         {
             // Leftover track status from a previous run: never save it as "original".
             this._captureGivenUp = true;

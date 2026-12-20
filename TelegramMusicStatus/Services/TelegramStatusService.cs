@@ -225,8 +225,9 @@ public class TelegramStatusService : ITelegramStatusService
                     this._state.AuthState = $"FLOOD_WAIT {waitSeconds}s";
                     Utils.WriteLine(
                         $"FLOOD_WAIT: Blocked for {waitSeconds} seconds ({waitSeconds / 60.0:F1} minutes). Will retry after {this._authBlockedUntil:yyyy-MM-dd HH:mm:ss} UTC");
-                    await this.NotifyBotAsync(
-                        $"🚫 Telegram FLOOD_WAIT: blocked for {waitSeconds}s, will retry automatically.");
+                    await this.NotifyBotAsync(BotText.Pick(this.BotLang,
+                        $"🚫 Telegram FLOOD_WAIT: blocked for {waitSeconds}s, will retry automatically.",
+                        $"🚫 Telegram FLOOD_WAIT: блокировка на {waitSeconds} с, повтор будет автоматически."));
                     return false;
                 }
                 catch (RpcException ex) when (ex.Code == 401 && !useRelogin && this.IsSessionError(ex))
@@ -274,6 +275,9 @@ public class TelegramStatusService : ITelegramStatusService
                ex.Message.Contains("SESSION_EXPIRED") ||
                ex.Message.Contains("AUTH_KEY_INVALID");
     }
+
+    /// <summary>Language of bot notifications (runtime /lang choice or the config default).</summary>
+    private BotLanguage BotLang => BotText.Effective(this._state, this._config.Entries);
 
     private async Task NotifyBotAsync(string message)
     {
@@ -386,8 +390,9 @@ public class TelegramStatusService : ITelegramStatusService
             }
 
             Utils.WriteLine($"FLOOD_WAIT when updating bio: Blocked for {waitSeconds} seconds. Bio update skipped.");
-            await this.NotifyBotAsync(
-                $"🚫 Telegram FLOOD_WAIT: bio update skipped, blocked for {waitSeconds}s.");
+            await this.NotifyBotAsync(BotText.Pick(this.BotLang,
+                $"🚫 Telegram FLOOD_WAIT: bio update skipped, blocked for {waitSeconds}s.",
+                $"🚫 Telegram FLOOD_WAIT: обновление био пропущено, блокировка на {waitSeconds} с."));
             return BioPublishResult.RateLimited;
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
@@ -533,7 +538,7 @@ public class TelegramStatusService : ITelegramStatusService
             if (this.UserBioList.Any(s => s == status)) return;
             this._currentBio = status;
             if (string.IsNullOrEmpty(status.Trim()) ||
-                Utils.IsValidTrackInfoFormat(status, this._config.Entries.PlayingIndicator))
+                AppStatusDetector.LooksLikeAppStatus(status, this._config.Entries))
             {
                 await this.SetUserDefaultBioAsync(BioUpdateKind.Manual);
                 return;

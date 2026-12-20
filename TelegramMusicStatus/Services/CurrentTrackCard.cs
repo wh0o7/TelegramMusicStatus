@@ -51,50 +51,55 @@ public static class CurrentTrackCard
             : new TrackCardSnapshot(lastPlayed.Track, lastPlayed.Source, TrackCardStatus.LastPlayed);
     }
 
-    public static string FormatSummary(TrackCardSnapshot snapshot)
+    public static string FormatSummary(TrackCardSnapshot snapshot, BotLanguage lang = BotLanguage.En)
     {
         var header = snapshot.Status switch
         {
-            TrackCardStatus.Playing => "▶️ Now playing",
-            TrackCardStatus.Paused => "⏸ Paused",
-            _ => "⏹ Last played"
+            TrackCardStatus.Playing => BotText.Pick(lang, "▶️ Now playing", "▶️ Сейчас играет"),
+            TrackCardStatus.Paused => BotText.Pick(lang, "⏸ Paused", "⏸ На паузе"),
+            _ => BotText.Pick(lang, "⏹ Last played", "⏹ Последний трек")
         };
         var name = snapshot.Track.FallbackTitle;
-        return $"{header} ({snapshot.Source})\n{(name.Length > 0 ? name : "Unknown track")}";
+        return $"{header} ({snapshot.Source})\n" +
+               (name.Length > 0 ? name : BotText.Pick(lang, "Unknown track", "Неизвестный трек"));
     }
 
-    public static string FormatInfo(TrackCardSnapshot snapshot)
+    public static string FormatInfo(TrackCardSnapshot snapshot, BotLanguage lang = BotLanguage.En)
     {
         var track = snapshot.Track;
         return string.Join('\n',
-            "ℹ️ Track info",
-            $"Title: {OrUnknown(track.Title)}",
-            $"Artist: {OrUnknown(track.Artist)}",
-            $"Album: {OrUnknown(track.Album)}",
-            $"Duration: {FormatDuration(track.Duration)}",
-            $"Source: {snapshot.Source}");
+            BotText.Pick(lang, "ℹ️ Track info", "ℹ️ О треке"),
+            $"{BotText.Pick(lang, "Title", "Название")}: {OrUnknown(track.Title)}",
+            $"{BotText.Pick(lang, "Artist", "Исполнитель")}: {OrUnknown(track.Artist)}",
+            $"{BotText.Pick(lang, "Album", "Альбом")}: {OrUnknown(track.Album)}",
+            $"{BotText.Pick(lang, "Duration", "Длительность")}: {FormatDuration(track.Duration)}",
+            $"{BotText.Pick(lang, "Source", "Источник")}: {snapshot.Source}");
     }
 
-    public static string FormatLink(TrackCardSnapshot snapshot)
+    public static string FormatLink(TrackCardSnapshot snapshot, BotLanguage lang = BotLanguage.En)
     {
         return IsWebUrl(snapshot.Track.Url)
             ? $"🔗 {snapshot.Track.FallbackTitle}\n{snapshot.Track.Url}"
-            : $"No track link is available from {snapshot.Source} for this track.";
+            : BotText.Pick(lang, $"No track link is available from {snapshot.Source} for this track.",
+                $"{snapshot.Source} не дал ссылку на этот трек.");
     }
 
-    public static string FormatLyricsSearch(TrackCardSnapshot snapshot)
+    public static string FormatLyricsSearch(TrackCardSnapshot snapshot, BotLanguage lang = BotLanguage.En)
     {
         var url = BuildLyricsSearchUrl(snapshot.Track);
         return url is null
-            ? "Not enough track metadata to search for lyrics."
-            : $"🔎 Lyrics search for {snapshot.Track.FallbackTitle}:\n{url}";
+            ? BotText.Pick(lang, "Not enough track metadata to search for lyrics.",
+                "Недостаточно данных о треке для поиска текста.")
+            : BotText.Pick(lang, $"🔎 Lyrics search for {snapshot.Track.FallbackTitle}:\n{url}",
+                $"🔎 Поиск текста «{snapshot.Track.FallbackTitle}»:\n{url}");
     }
 
     /// <summary>
     ///     Messages answering the Lyrics button: the text itself (split to Telegram's limit,
     ///     at most a few messages) or an honest status plus the search link as a fallback.
     /// </summary>
-    public static IReadOnlyList<string> FormatLyricsText(TrackCardSnapshot snapshot, LyricsResult result)
+    public static IReadOnlyList<string> FormatLyricsText(TrackCardSnapshot snapshot, LyricsResult result,
+        BotLanguage lang = BotLanguage.En)
     {
         var name = snapshot.Track.FallbackTitle;
         switch (result.Status)
@@ -104,24 +109,31 @@ public static class CurrentTrackCard
                 // Header and footer are budgeted out of Telegram's 4096-char limit, so even a
                 // single part carrying both (and a very long title) always fits.
                 var header = $"📝 {BioFormatter.TruncateToCharBudget(name, 200)}\n\n";
-                const string footer = "\n\n… (too long for the chat, the rest is cut)\nSource: LRCLIB";
+                var source = BotText.Pick(lang, "Source: LRCLIB", "Источник: LRCLIB");
+                var footer = BotText.Pick(lang, "\n\n… (too long for the chat, the rest is cut)\n",
+                    "\n\n… (слишком длинно для чата, остальное обрезано)\n") + source;
                 var budget = TelegramMessageLimit - header.Length - footer.Length - 16;
                 var (parts, truncated) = LyricsMatching.SplitForTelegram(result.Text, budget);
                 var messages = parts.ToList();
                 messages[0] = header + messages[0];
-                messages[^1] += truncated ? footer : "\n\nSource: LRCLIB";
+                messages[^1] += truncated ? footer : "\n\n" + source;
                 return messages;
             }
             case LyricsStatus.Instrumental:
-                return [$"🎼 {name} is an instrumental — there are no lyrics."];
+                return [BotText.Pick(lang, $"🎼 {name} is an instrumental — there are no lyrics.",
+                    $"🎼 {name} — инструментал, слов нет.")];
             case LyricsStatus.RateLimited:
                 return [result.RetryAfterSeconds is { } s
-                    ? $"The lyrics service is busy (rate limit) — try again in {s}s."
-                    : "The lyrics service is busy (rate limit) — try again later."];
+                    ? BotText.Pick(lang, $"The lyrics service is busy (rate limit) — try again in {s}s.",
+                        $"Сервис текстов перегружен (лимит запросов) — попробуйте через {s} с.")
+                    : BotText.Pick(lang, "The lyrics service is busy (rate limit) — try again later.",
+                        "Сервис текстов перегружен (лимит запросов) — попробуйте позже.")];
             case LyricsStatus.Failed:
-                return ["Could not reach the lyrics service (LRCLIB).\n" + FormatLyricsSearch(snapshot)];
+                return [BotText.Pick(lang, "Could not reach the lyrics service (LRCLIB).\n",
+                    "Сервис текстов (LRCLIB) недоступен.\n") + FormatLyricsSearch(snapshot, lang)];
             default:
-                return ["No lyrics found for this track on LRCLIB.\n" + FormatLyricsSearch(snapshot)];
+                return [BotText.Pick(lang, "No lyrics found for this track on LRCLIB.\n",
+                    "На LRCLIB нет текста этого трека.\n") + FormatLyricsSearch(snapshot, lang)];
         }
     }
 
@@ -136,24 +148,27 @@ public static class CurrentTrackCard
         return query.Length == 0 ? null : "https://genius.com/search?q=" + Uri.EscapeDataString(query);
     }
 
-    public static InlineKeyboardMarkup BuildKeyboard(long cardId)
+    public static InlineKeyboardMarkup BuildKeyboard(long cardId, BotLanguage lang = BotLanguage.En)
     {
         return new InlineKeyboardMarkup(new[]
         {
             new[]
             {
-                InlineKeyboardButton.WithCallbackData("🔗 Link", BuildCallbackData(TrackCardAction.Link, cardId)),
-                InlineKeyboardButton.WithCallbackData("ℹ️ Info", BuildCallbackData(TrackCardAction.Info, cardId))
+                InlineKeyboardButton.WithCallbackData(BotText.Pick(lang, "🔗 Link", "🔗 Ссылка"),
+                    BuildCallbackData(TrackCardAction.Link, cardId)),
+                InlineKeyboardButton.WithCallbackData(BotText.Pick(lang, "ℹ️ Info", "ℹ️ Инфо"),
+                    BuildCallbackData(TrackCardAction.Info, cardId))
             },
             new[]
             {
-                InlineKeyboardButton.WithCallbackData("📝 Lyrics", BuildCallbackData(TrackCardAction.Lyrics, cardId)),
-                InlineKeyboardButton.WithCallbackData("🔎 Lyrics search",
+                InlineKeyboardButton.WithCallbackData(BotText.Pick(lang, "📝 Lyrics", "📝 Текст"),
+                    BuildCallbackData(TrackCardAction.Lyrics, cardId)),
+                InlineKeyboardButton.WithCallbackData(BotText.Pick(lang, "🔎 Lyrics search", "🔎 Найти текст"),
                     BuildCallbackData(TrackCardAction.LyricsSearch, cardId))
             },
             new[]
             {
-                InlineKeyboardButton.WithCallbackData("🔄 Refresh",
+                InlineKeyboardButton.WithCallbackData(BotText.Pick(lang, "🔄 Refresh", "🔄 Обновить"),
                     BuildCallbackData(TrackCardAction.Refresh, cardId))
             }
         });

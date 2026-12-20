@@ -15,6 +15,7 @@ public sealed class AppState
     private int _generation;
     private volatile bool _shuttingDown;
     private PlayedTrack? _lastPlayed;
+    private int _languageOverride = -1;
 
     public AppState(TimeProvider timeProvider)
     {
@@ -43,6 +44,20 @@ public sealed class AppState
 
     /// <summary>Source label of <see cref="PausedTrack" />.</summary>
     public string? PausedSource { get; set; }
+
+    /// <summary>
+    ///     Bot language chosen with /lang that could not be saved to config.json (it then
+    ///     lasts until a restart or a successful /reload); null when the config value rules.
+    /// </summary>
+    public BotLanguage? LanguageOverride
+    {
+        get
+        {
+            var value = Volatile.Read(ref this._languageOverride);
+            return value < 0 ? null : (BotLanguage)value;
+        }
+        set => Volatile.Write(ref this._languageOverride, value is { } language ? (int)language : -1);
+    }
 
     // --- lifecycle ----------------------------------------------------------
     public bool ManualPause { get; set; }

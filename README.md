@@ -68,7 +68,8 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
   "Bot": {
     "Token": "123456789:YOUR_BOT_TOKEN",
     "OwnerUserId": 123456789,
-    "NotifyOnStateChange": true
+    "NotifyOnStateChange": true,
+    "Language": "en"
   },
   "PublishDelaySeconds": 0,
   "AllowNonAtomicConfigWrites": false,
@@ -110,7 +111,7 @@ JSON uses **PascalCase** property names (`System.Text.Json`). Optional objects c
 
 - `RestoreBio` ♻️: optional restoration of your original bio (off by default) — see **RestoreBio** below.
 
-**Live vs restart-required settings.** `/reload` (or editing `config.json` and sending `/reload`) applies immediately: intervals, `IsDeployed`, `IsDefaultBioOnPause`, `PlayingIndicator`, `UserBio`, `Bot.OwnerUserId` / `NotifyOnStateChange`, `BioTemplates`, `RestoreBio`, `PublishDelaySeconds`, `AllowNonAtomicConfigWrites`. Changes that need an **app restart**: any provider credentials/tokens (`SpotifyApp`, `SpotifyAccount`, `LastFmApi`, `YandexMusicAccount`, `TelegramAccount`) and `Bot.Token`. If validation finds critical errors, `/reload` keeps the previous settings and reports the problems.
+**Live vs restart-required settings.** `/reload` (or editing `config.json` and sending `/reload`) applies immediately: intervals, `IsDeployed`, `IsDefaultBioOnPause`, `PlayingIndicator`, `UserBio`, `Bot.OwnerUserId` / `NotifyOnStateChange` / `Language`, `BioTemplates`, `RestoreBio`, `PublishDelaySeconds`, `AllowNonAtomicConfigWrites`. Changes that need an **app restart**: any provider credentials/tokens (`SpotifyApp`, `SpotifyAccount`, `LastFmApi`, `YandexMusicAccount`, `TelegramAccount`) and `Bot.Token`. If validation finds critical errors, `/reload` keeps the previous settings and reports the problems.
 
 ## Control Bot (optional) 🤖
 
@@ -122,7 +123,8 @@ Add to `config.json`:
 "Bot": {
   "Token": "123456789:YOUR_BOT_TOKEN",
   "OwnerUserId": 123456789,
-  "NotifyOnStateChange": true
+  "NotifyOnStateChange": true,
+  "Language": "en"
 }
 ```
 
@@ -131,6 +133,7 @@ Add to `config.json`:
 - **There is no auto-binding anymore.** If `OwnerUserId` is missing or invalid, management commands are disabled with a warning in the log while the rest of the app keeps working (tracking, notifications queueing, etc.).
 - Legacy `ChatId` (a private chat id from the old first-`/start` binding) still works as a fallback when `OwnerUserId` is absent; new setups should use `OwnerUserId`.
 - `NotifyOnStateChange` — notify the owner when playback starts or pauses.
+- `Language` — language of the bot's messages, buttons and command menu: `"en"` (default when absent) or `"ru"`. The owner can switch it at runtime with `/lang`; the choice is saved back to `config.json`. An unknown value gives a warning and falls back to English. Console logs stay in English.
 
 | Command | Action |
 | --- | --- |
@@ -141,6 +144,7 @@ Add to `config.json`:
 | `/setbio <text>` | set the bio manually (auto-updates pause until `/resume`; never overwritten by auto-updates) |
 | `/reload` | safe re-read of `config.json`: validate → apply live settings → report; on errors the old settings stay |
 | `/interval <seconds>` | set the polling interval 10–300 (saved to config, then applied through the same validation as `/reload`) |
+| `/lang [en\|ru]` | bot language: without an argument shows 🇬🇧/🇷🇺 buttons, with one switches at once. Saved to `Bot.Language` in `config.json` (same validated reload as `/interval`); if the file cannot be written, the language still applies until a restart or the next successful `/reload` |
 | `/help` | command list |
 
 The bot also notifies the owner about Telegram `FLOOD_WAIT`. At startup the command menu is registered for the owner's chat; editing an already sent command message does not run it again.
@@ -182,7 +186,7 @@ Order of precedence when nothing is playing: **`Paused`** (while inside the idle
 
 Optional, **off by default**. When enabled, the app captures your current bio once at startup (before the first automatic publication) and later restores it instead of leaving a track status behind:
 
-- **After `AfterIdleSeconds`** of no playback (default 300 s), **on `/pause`** (`OnPause`, default true) and **on clean shutdown** (`OnShutdown`, default true — a second Ctrl+C still force-quits).
+- **After `AfterIdleSeconds`** of no playback (default 300 s), **on `/pause`** (`OnPause`, default true) and **on clean shutdown** (`OnShutdown`, default true — Ctrl+C and SIGTERM, i.e. `docker stop` / systemd, both shut down cleanly; a second Ctrl+C or signal still force-quits). Keep the stop timeout at the default 10 s or more: the restore and the default bio each get up to 5 s.
 - **Strict guard:** the restore only happens while the live bio still equals the last value the app set. If you edited the bio yourself, the app leaves it alone (and stops trying until playback resumes).
 - Bounded attempts (3 **real failed writes** per playing episode, retried on the next poll): a superseded attempt (a newer command won) or a rate-limited one (no request went out) does **not** consume the budget. `FLOOD_WAIT` never triggers per-tick requests (neither writes nor the guard read), and the shutdown restore has its own 5-second budget; if it has not finished by then, the default bio is not written over it.
 - If Telegram is not logged in yet at startup (`FLOOD_WAIT`, no network), the original is captured after login instead of being skipped for the whole session (up to 3 failed reads are retried); the state file is loaded only once the account id is known. If the app has already written a status by the time it can read the bio, that bio is **not** taken as the original — restore then stays off for the session rather than restoring a stale status.

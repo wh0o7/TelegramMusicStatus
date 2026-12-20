@@ -73,6 +73,12 @@ public record BotSettings
     ///     backward compatibility with configs written before <see cref="OwnerUserId" />.
     /// </summary>
     public long? ChatId { get; set; }
+
+    /// <summary>
+    ///     Default language of the bot's messages: "en" (default) or "ru". The owner can
+    ///     switch it at runtime with /lang, which also saves it here.
+    /// </summary>
+    public string? Language { get; set; }
 }
 
 /// <summary>

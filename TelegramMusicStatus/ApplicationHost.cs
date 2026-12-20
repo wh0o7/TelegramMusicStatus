@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
@@ -153,6 +154,40 @@ internal sealed class ApplicationHost
         this.RequestShutdown();
     }
 
+    /// <summary>
+    ///     SIGTERM (<c>docker stop</c>, systemd, Kubernetes): the same graceful shutdown as the
+    ///     first Ctrl+C — RestoreBio.OnShutdown and the default bio on exit run before the
+    ///     process ends. A second signal while already shutting down terminates at once.
+    /// </summary>
+    internal void OnTerminationSignal(PosixSignalContext context)
+    {
+        if (this._cts.IsCancellationRequested)
+        {
+            context.Cancel = false;
+            return;
+        }
+
+        context.Cancel = true; // the app exits on its own once the shutdown is done
+        Utils.WriteLine($"{context.Signal} received — shutting down gracefully.");
+        this.RequestShutdown();
+    }
+
+    /// <summary>Whether a shutdown was requested (Ctrl+C, SIGTERM or the poll loop).</summary>
+    internal bool IsShutdownRequested
+    {
+        get
+        {
+            try
+            {
+                return this._cts.IsCancellationRequested;
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
+            }
+        }
+    }
+
     // — Control surface used by the bot —
 
     /// <summary>
@@ -182,16 +217,40 @@ internal sealed class ApplicationHost
         }
     }
 
-    internal async Task<BioPublishResult> SetBioFromBotAsync(string bio)
+    internal Task<BioPublishResult> SetBioFromBotAsync(string bio)
     {
-        // Pause first (generation bump included) so no automatic update can overwrite
-        // the manual bio; the write itself is manual and bypasses the pause gate.
-        this._state.ManualPause = true;
-        this._state.BumpGeneration();
-        this._state.Debouncer.Clear();
-        Utils.WriteLine("Tracking paused (via bot, after /setbio).");
-        if (this._publisher is null) return BioPublishResult.Failed;
-        return await this._publisher.PublishManualAsync(bio);
+        return SetManualBioAsync(this._state, this._publisher, bio);
+    }
+
+    /// <summary>
+    ///     /setbio: pause first (generation bump included) so no automatic update can overwrite
+    ///     the manual bio; the write itself is manual and bypasses the pause gate. When the bio
+    ///     did not land (Telegram error, FLOOD_WAIT) the previous pause state comes back —
+    ///     otherwise a failed /setbio would silently stop tracking.
+    /// </summary>
+    internal static async Task<BioPublishResult> SetManualBioAsync(AppState state, BioPublisher? publisher,
+        string bio)
+    {
+        var wasPaused = state.ManualPause;
+        state.ManualPause = true;
+        state.BumpGeneration();
+        state.Debouncer.Clear();
+
+        var result = publisher is null ? BioPublishResult.Failed : await publisher.PublishManualAsync(bio);
+        if (result is BioPublishResult.Updated or BioPublishResult.Unchanged)
+        {
+            Utils.WriteLine("Tracking paused (via bot, after /setbio).");
+            return result;
+        }
+
+        if (!wasPaused && !state.IsShuttingDown)
+        {
+            state.ManualPause = false;
+            state.BumpGeneration(); // a fresh start, like /resume
+            Utils.WriteLine($"/setbio not applied ({result}) — tracking continues.");
+        }
+
+        return result;
     }
 
     /// <summary>Snapshot for the bot's <c>/current</c> card (playing → paused → last played).</summary>
@@ -203,26 +262,35 @@ internal sealed class ApplicationHost
             this._state.PausedTrack, this._state.PausedSource);
     }
 
+    /// <summary>Language of the bot's replies (runtime choice or the config default).</summary>
+    private BotLanguage Lang => BotText.Effective(this._state, this._config?.Entries);
+
     internal string GetStatusText()
     {
+        var lang = this.Lang;
+        string L(string en, string ru) => BotText.Pick(lang, en, ru);
+
         var entries = this._config?.Entries;
         var lines = new List<string>
         {
             this._state.ManualPause
-                ? "State: ⏸ manual pause (auto-updates off)"
-                : this._state.IsPlaying ? "State: ▶ playing" : "State: ⏸ not playing"
+                ? L("State: ⏸ manual pause (auto-updates off)", "Состояние: ⏸ ручная пауза (автообновление выключено)")
+                : this._state.IsPlaying
+                    ? L("State: ▶ playing", "Состояние: ▶ играет")
+                    : L("State: ⏸ not playing", "Состояние: ⏸ ничего не играет")
         };
 
         if (this._state.IsPlaying)
-            lines.Add($"Track: {this._state.CurrentTrack ?? "unknown"} ({this._state.CurrentSource ?? "?"})");
+            lines.Add($"{L("Track", "Трек")}: {this._state.CurrentTrack ?? L("unknown", "неизвестен")} ({this._state.CurrentSource ?? "?"})");
         else if (this._state.CurrentTrack is not null)
-            lines.Add($"Last track: {this._state.CurrentTrack} ({this._state.CurrentSource ?? "?"})");
+            lines.Add($"{L("Last track", "Последний трек")}: {this._state.CurrentTrack} ({this._state.CurrentSource ?? "?"})");
 
-        lines.Add(
-            $"Polling: every {this._interval / 1000}s (wait mode: {this._waitInterval / 1000}s{(this._isWaitMode ? ", active" : "")})");
+        var waitActive = this._isWaitMode ? L(", active", ", активен") : "";
+        lines.Add(L($"Polling: every {this._interval / 1000}s (wait mode: {this._waitInterval / 1000}s{waitActive})",
+            $"Опрос: каждые {this._interval / 1000} с (режим ожидания: {this._waitInterval / 1000} с{waitActive})"));
         if (!this._state.ManualPause)
-            lines.Add($"Next check: {this._state.NextCheckAt:HH:mm:ss}");
-        lines.Add($"Telegram auth: {this._state.AuthState}");
+            lines.Add($"{L("Next check", "Следующая проверка")}: {this._state.NextCheckAt:HH:mm:ss}");
+        lines.Add($"{L("Telegram auth", "Авторизация Telegram")}: {this._state.AuthState}");
 
         if (entries is not null)
         {
@@ -230,21 +298,26 @@ internal sealed class ApplicationHost
             if (MainConfigValidation.IsSpotifyEnabled(entries)) sources.Add("Spotify");
             if (entries.LastFmApi is not null) sources.Add("LastFm");
             if (entries.YandexMusicAccount is not null) sources.Add("YandexMusic");
-            lines.Add(sources.Count > 0 ? $"Sources: {string.Join(", ", sources)}" : "Sources: none configured");
+            lines.Add(sources.Count > 0
+                ? $"{L("Sources", "Источники")}: {string.Join(", ", sources)}"
+                : L("Sources: none configured", "Источники: не настроены"));
 
             if (entries.PublishDelaySeconds > 0)
-                lines.Add($"Publish delay: {entries.PublishDelaySeconds}s");
+                lines.Add(L($"Publish delay: {entries.PublishDelaySeconds}s", $"Задержка публикации: {entries.PublishDelaySeconds} с"));
             lines.Add(entries.RestoreBio?.Enabled == true
-                ? $"RestoreBio: on (idle window {MainConfigValidation.IdleThresholdSeconds(entries)}s)"
-                : "RestoreBio: off");
+                ? L($"RestoreBio: on (idle window {MainConfigValidation.IdleThresholdSeconds(entries)}s)",
+                    $"RestoreBio: вкл. (окно простоя {MainConfigValidation.IdleThresholdSeconds(entries)} с)")
+                : L("RestoreBio: off", "RestoreBio: выкл."));
             var templates = entries.BioTemplates;
             if (templates is not null)
-                lines.Add(
-                    $"Templates: playing={(string.IsNullOrWhiteSpace(templates.Playing) ? "legacy" : "set")}, " +
-                    $"paused={(string.IsNullOrWhiteSpace(templates.Paused) ? "legacy" : "set")}, " +
-                    $"idle={(string.IsNullOrWhiteSpace(templates.Idle) ? "legacy" : "set")}");
+            {
+                string State(string? t) => string.IsNullOrWhiteSpace(t) ? L("legacy", "стандартный") : L("set", "задан");
+                lines.Add($"{L("Templates", "Шаблоны")}: playing={State(templates.Playing)}, " +
+                          $"paused={State(templates.Paused)}, idle={State(templates.Idle)}");
+            }
         }
 
+        lines.Add($"{L("Language", "Язык")}: {BotText.DisplayName(lang)}");
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -258,40 +331,55 @@ internal sealed class ApplicationHost
     {
         var outcome = await ConfigReloadPipeline.ApplyAsync(this._configStore!, this._config!);
         if (!outcome.Applied)
-            return "Config reload failed (old settings kept):\n- " + string.Join("\n- ", outcome.Errors);
+            return BotText.Pick(this.Lang, "Config reload failed (old settings kept):\n- ",
+                       "Не удалось перечитать конфиг (старые настройки сохранены):\n- ") +
+                   string.Join("\n- ", outcome.Errors);
 
         // One immutable snapshot is now live: bump the generation so every decision made
         // under the previous config (an in-flight poll or publication) is discarded, and
         // refresh the write-mode flag from the fresh entries.
         this.OnConfigApplied(outcome.Entries!);
 
+        // Reply in the language of the freshly loaded config.
+        var lang = this.Lang;
+        string L(string en, string ru) => BotText.Pick(lang, en, ru);
         try
         {
             var entries = this._config!.Entries;
-            var notes = new List<string> { "Config reloaded." };
-            notes.Add("Generation bumped — publications from the previous config are discarded.");
-            notes.AddRange(outcome.Warnings.Select(w => $"Warning: {w}"));
-            notes.Add($"Polling: {this._interval / 1000}s, wait: {this._waitInterval / 1000}s");
-            notes.Add($"Playing indicator: \"{entries.PlayingIndicator ?? "default"}\"");
-            notes.Add($"Deployed mode: {(entries.Settings!.IsDeployed ? "on (no pause prompts)" : "off")}");
+            var notes = new List<string> { L("Config reloaded.", "Конфиг перечитан.") };
+            notes.Add(L("Generation bumped — publications from the previous config are discarded.",
+                "Поколение увеличено — публикации по старому конфигу отброшены."));
+            notes.AddRange(outcome.Warnings.Select(w => $"{L("Warning", "Предупреждение")}: {w}"));
+            notes.Add(L($"Polling: {this._interval / 1000}s, wait: {this._waitInterval / 1000}s",
+                $"Опрос: {this._interval / 1000} с, ожидание: {this._waitInterval / 1000} с"));
+            notes.Add($"{L("Playing indicator", "Индикатор")}: \"{entries.PlayingIndicator ?? L("default", "по умолчанию")}\"");
+            notes.Add(entries.Settings!.IsDeployed
+                ? L("Deployed mode: on (no pause prompts)", "Режим сервера: вкл. (без вопросов о паузе)")
+                : L("Deployed mode: off", "Режим сервера: выкл."));
             notes.Add(entries.PublishDelaySeconds > 0
-                ? $"Publish delay: {entries.PublishDelaySeconds}s"
-                : "Publish delay: off (immediate)");
+                ? L($"Publish delay: {entries.PublishDelaySeconds}s", $"Задержка публикации: {entries.PublishDelaySeconds} с")
+                : L("Publish delay: off (immediate)", "Задержка публикации: нет (сразу)"));
             notes.Add(entries.RestoreBio?.Enabled == true
-                ? $"RestoreBio: on (idle {MainConfigValidation.IdleThresholdSeconds(entries)}s, " +
+                ? L($"RestoreBio: on (idle {MainConfigValidation.IdleThresholdSeconds(entries)}s, ",
+                      $"RestoreBio: вкл. (простой {MainConfigValidation.IdleThresholdSeconds(entries)} с, ") +
                   $"onPause={entries.RestoreBio.OnPause}, onShutdown={entries.RestoreBio.OnShutdown})"
-                : "RestoreBio: off");
+                : L("RestoreBio: off", "RestoreBio: выкл."));
             notes.Add(string.IsNullOrWhiteSpace(entries.Bot?.Token)
-                ? "Bot: disabled in config (restart the app to enable)."
+                ? L("Bot: disabled in config (restart the app to enable).",
+                    "Бот: выключен в конфиге (чтобы включить, перезапустите приложение).")
                 : TelegramBotService.ResolveOwnerUserId(entries.Bot) is null
-                    ? "Bot: running, but management commands are disabled — set Bot.OwnerUserId."
-                    : "Bot: owner changes apply immediately; token changes require a restart.");
-            notes.Add("Spotify/LastFm/Yandex credential changes require an app restart.");
+                    ? L("Bot: running, but management commands are disabled — set Bot.OwnerUserId.",
+                        "Бот: работает, но команды управления выключены — задайте Bot.OwnerUserId.")
+                    : L("Bot: owner changes apply immediately; token changes require a restart.",
+                        "Бот: смена владельца применяется сразу, смена токена — после перезапуска."));
+            notes.Add($"{L("Language", "Язык")}: {BotText.DisplayName(lang)}");
+            notes.Add(L("Spotify/LastFm/Yandex credential changes require an app restart.",
+                "Смена учётных данных Spotify/LastFm/Yandex требует перезапуска приложения."));
             return string.Join(Environment.NewLine, notes);
         }
         catch (Exception ex)
         {
-            return $"Config reload failed: {ex.Message}";
+            return $"{L("Config reload failed", "Не удалось перечитать конфиг")}: {ex.Message}";
         }
     }
 
@@ -302,14 +390,20 @@ internal sealed class ApplicationHost
     private void OnConfigApplied(MainConfig entries)
     {
         this._state.BumpGeneration();
+        // The file is authoritative again: a /lang choice that could not be saved is dropped.
+        this._state.LanguageOverride = null;
         this._configStore!.AllowInPlaceFallback = entries.AllowNonAtomicConfigWrites;
         this.ApplyIntervalSettings();
     }
 
     internal async Task<string> SetIntervalFromBotAsync(string args)
     {
-        if (!int.TryParse(args, out var seconds)) return "Usage: /interval <seconds> (10-300).";
-        if (seconds is < 10 or > 300) return "Interval must be between 10 and 300 seconds.";
+        var lang = this.Lang;
+        string L(string en, string ru) => BotText.Pick(lang, en, ru);
+        if (!int.TryParse(args, out var seconds))
+            return L("Usage: /interval <seconds> (10-300).", "Использование: /interval <секунды> (10-300).");
+        if (seconds is < 10 or > 300)
+            return L("Interval must be between 10 and 300 seconds.", "Интервал должен быть от 10 до 300 секунд.");
 
         try
         {
@@ -328,19 +422,62 @@ internal sealed class ApplicationHost
             // edits, which must never go live unvalidated.
             var outcome = await ConfigReloadPipeline.ApplyAsync(this._configStore, this._config!);
             if (!outcome.Applied)
-                return $"Interval {seconds}s saved to config.json, but the file has errors, so live " +
-                       "settings were NOT reloaded (old settings kept):\n- " + string.Join("\n- ", outcome.Errors);
+                return L($"Interval {seconds}s saved to config.json, but the file has errors, so live " +
+                         "settings were NOT reloaded (old settings kept):\n- ",
+                           $"Интервал {seconds} с сохранён в config.json, но в файле есть ошибки, поэтому " +
+                           "настройки НЕ перечитаны (старые сохранены):\n- ") +
+                       string.Join("\n- ", outcome.Errors);
 
             this.OnConfigApplied(outcome.Entries!);
             Utils.WriteLine($"Polling interval changed to {seconds}s (via bot, saved to config.json).");
-            var reply = $"Interval set to {seconds}s and saved to config.json (config re-validated and reloaded).";
+            var reply = L($"Interval set to {seconds}s and saved to config.json (config re-validated and reloaded).",
+                $"Интервал {seconds} с задан и сохранён в config.json (конфиг проверен и перечитан).");
             return outcome.Warnings.Count == 0
                 ? reply
-                : reply + "\n" + string.Join("\n", outcome.Warnings.Select(w => $"Warning: {w}"));
+                : reply + "\n" + string.Join("\n",
+                    outcome.Warnings.Select(w => $"{L("Warning", "Предупреждение")}: {w}"));
         }
         catch (Exception ex)
         {
-            return $"Failed to set interval: {ex.Message}";
+            return $"{L("Failed to set interval", "Не удалось задать интервал")}: {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    ///     /lang: saves <c>Bot.Language</c> to config.json through the same validated reload as
+    ///     /interval. If the file cannot be written (or has unrelated errors) the choice still
+    ///     applies now, as a runtime override until a restart or a successful /reload.
+    /// </summary>
+    internal async Task<string> SetLanguageFromBotAsync(BotLanguage language)
+    {
+        string L(string en, string ru) => BotText.Pick(language, en, ru);
+        var name = BotText.DisplayName(language);
+        try
+        {
+            var store = this._configStore!;
+            await SaveLanguageAsync(store, language);
+
+            var outcome = await ConfigReloadPipeline.ApplyAsync(store, this._config!);
+            if (outcome.Applied)
+            {
+                this.OnConfigApplied(outcome.Entries!);
+                Utils.WriteLine($"Bot language changed to {BotText.Code(language)} (via bot, saved to config.json).");
+                return L($"Language: {name}. Saved to config.json.", $"Язык: {name}. Сохранено в config.json.");
+            }
+
+            this._state.LanguageOverride = language;
+            return L($"Language: {name}. Saved to config.json, but the file has errors, so other settings " +
+                     "were not reloaded:\n- ",
+                       $"Язык: {name}. Сохранено в config.json, но в файле есть ошибки, поэтому остальные " +
+                       "настройки не перечитаны:\n- ") +
+                   string.Join("\n- ", outcome.Errors);
+        }
+        catch (Exception ex)
+        {
+            this._state.LanguageOverride = language;
+            Utils.WriteLine($"Bot language set to {BotText.Code(language)} until restart: could not save config.json ({ex.Message}).");
+            return L($"Language: {name} until the app restarts — config.json could not be saved: {ex.Message}",
+                $"Язык: {name} до перезапуска приложения — не удалось сохранить config.json: {ex.Message}");
         }
     }
 
@@ -489,9 +626,12 @@ internal sealed class ApplicationHost
         if (this._bot is null) return;
         if (this._config?.Entries.Bot is not { NotifyOnStateChange: true }) return;
 
+        var lang = this.Lang;
         var message = isPlaying
-            ? $"🎵 Playing: {this._state.CurrentTrack ?? "unknown track"} ({this._state.CurrentSource ?? "?"})"
-            : "⏸ Music paused.";
+            ? BotText.Pick(lang, "🎵 Playing: ", "🎵 Играет: ") +
+              $"{this._state.CurrentTrack ?? BotText.Pick(lang, "unknown track", "неизвестный трек")} " +
+              $"({this._state.CurrentSource ?? "?"})"
+            : BotText.Pick(lang, "⏸ Music paused.", "⏸ Музыка на паузе.");
         await this._bot.NotifyAsync(message);
     }
 
@@ -504,6 +644,21 @@ internal sealed class ApplicationHost
         this._waitInterval = settings.WaitInterval is >= 20 and <= 600
             ? settings.WaitInterval * 1000
             : this._interval * 2;
+    }
+
+    /// <summary>Writes <c>Bot.Language</c> into config.json, keeping every other key.</summary>
+    internal static Task SaveLanguageAsync(ConfigStore store, BotLanguage language)
+    {
+        return store.PatchAsync(config =>
+        {
+            if (config["Bot"] is not JsonObject bot)
+            {
+                bot = new JsonObject();
+                config["Bot"] = bot;
+            }
+
+            bot["Language"] = BotText.Code(language);
+        });
     }
 
     private Task<bool> PausePrompt()

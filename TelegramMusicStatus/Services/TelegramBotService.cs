@@ -4,6 +4,7 @@ using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types.Enums;
+using Telegram.Bot.Types.ReplyMarkups;
 using TelegramMusicStatus.Config;
 
 namespace TelegramMusicStatus.Services;
@@ -19,14 +20,14 @@ public interface IBotNotifier
 
 /// <summary>
 ///     Optional control bot (separate bot token, Bot API over direct HTTPS).
-///     Commands: /status /current /pause /resume /setbio /reload /interval /help.
+///     Commands: /status /current /pause /resume /setbio /reload /interval /lang /help.
 ///     The owner is the explicit <c>Bot.OwnerUserId</c> (legacy: <c>Bot.ChatId</c>) —
 ///     there is no auto-binding: an unconfigured owner means commands stay disabled while
 ///     the rest of the application keeps running.
 /// </summary>
 internal sealed class TelegramBotService : IBotNotifier
 {
-    private const string HelpText = """
+    private const string HelpTextEn = """
         Commands:
         /status - current tracking state
         /current - current track card with buttons (link, info, lyrics text, lyrics search)
@@ -35,8 +36,24 @@ internal sealed class TelegramBotService : IBotNotifier
         /setbio <text> - set the bio manually (pauses auto-updates)
         /reload - reload config.json (live settings are applied immediately)
         /interval <seconds> - set polling interval, 10-300 (saved to config)
+        /lang [en|ru] - bot language (saved to config)
         /help - this message
         """;
+
+    private const string HelpTextRu = """
+        Команды:
+        /status - состояние отслеживания
+        /current - карточка текущего трека с кнопками (ссылка, инфо, текст песни, поиск текста)
+        /pause - перестать обновлять био
+        /resume - снова обновлять био
+        /setbio <текст> - задать био вручную (автообновление встанет на паузу)
+        /reload - перечитать config.json (настройки применяются сразу)
+        /interval <секунды> - интервал опроса, 10-300 (сохраняется в конфиг)
+        /lang [en|ru] - язык бота (сохраняется в конфиг)
+        /help - эта справка
+        """;
+
+    private const string LanguageCallbackPrefix = "lang:";
 
     private readonly IConfig<MainConfig> _config;
     private readonly CancellationTokenSource _cts = new();
@@ -44,29 +61,43 @@ internal sealed class TelegramBotService : IBotNotifier
     private readonly object _pendingLock = new();
     private readonly TrackCardCache _cards = new();
     private readonly ILyricsClient? _lyrics;
+    private readonly AppState? _state;
 
-    /// <summary>Command menu shown by Telegram clients (registered best-effort at startup).</summary>
-    private static readonly BotCommand[] MenuCommands =
-    [
-        new() { Command = "current", Description = "Current track: link, info, lyrics" },
-        new() { Command = "status", Description = "Tracking state" },
-        new() { Command = "pause", Description = "Stop updating the bio" },
-        new() { Command = "resume", Description = "Resume updating the bio" },
-        new() { Command = "setbio", Description = "Set the bio manually" },
-        new() { Command = "reload", Description = "Reload config.json" },
-        new() { Command = "interval", Description = "Set polling interval (seconds)" },
-        new() { Command = "help", Description = "Command list" }
-    ];
+    /// <summary>Command menu shown by Telegram clients (owner's chat, in the bot language).</summary>
+    internal static BotCommand[] MenuCommands(BotLanguage lang)
+    {
+        return
+        [
+            new() { Command = "current", Description = BotText.Pick(lang, "Current track: link, info, lyrics", "Текущий трек: ссылка, инфо, текст") },
+            new() { Command = "status", Description = BotText.Pick(lang, "Tracking state", "Состояние отслеживания") },
+            new() { Command = "pause", Description = BotText.Pick(lang, "Stop updating the bio", "Перестать обновлять био") },
+            new() { Command = "resume", Description = BotText.Pick(lang, "Resume updating the bio", "Снова обновлять био") },
+            new() { Command = "setbio", Description = BotText.Pick(lang, "Set the bio manually", "Задать био вручную") },
+            new() { Command = "reload", Description = BotText.Pick(lang, "Reload config.json", "Перечитать config.json") },
+            new() { Command = "interval", Description = BotText.Pick(lang, "Set polling interval (seconds)", "Интервал опроса (секунды)") },
+            new() { Command = "lang", Description = BotText.Pick(lang, "Bot language: en / ru", "Язык бота: en / ru") },
+            new() { Command = "help", Description = BotText.Pick(lang, "Command list", "Список команд") }
+        ];
+    }
+
+    internal static string HelpText(BotLanguage lang)
+    {
+        return BotText.Pick(lang, HelpTextEn, HelpTextRu);
+    }
+
+    /// <summary>Current bot language (runtime choice or the config default).</summary>
+    private BotLanguage Lang => BotText.Effective(this._state, this._config.Entries);
 
     private TelegramBotClient? _bot;
     private string? _botUsername;
     private ApplicationHost? _host;
     private bool _missingOwnerLogged;
 
-    public TelegramBotService(IConfig<MainConfig> config, ILyricsClient? lyrics = null)
+    public TelegramBotService(IConfig<MainConfig> config, ILyricsClient? lyrics = null, AppState? state = null)
     {
         this._config = config;
         this._lyrics = lyrics;
+        this._state = state;
     }
 
     /// <summary>
@@ -140,17 +171,7 @@ internal sealed class TelegramBotService : IBotNotifier
             this._bot.OnMessage += this.OnMessage;
             this._bot.OnUpdate += this.OnUpdate;
 
-            try
-            {
-                // Menu for the owner's chat only: other users have no commands to see.
-                var menuOwner = ResolveOwnerUserId(this._config.Entries.Bot);
-                if (menuOwner is not null)
-                    await this._bot.SetMyCommands(MenuCommands, BotCommandScope.Chat(menuOwner.Value));
-            }
-            catch (Exception ex)
-            {
-                Utils.WriteLine($"Telegram bot: command menu not registered ({ex.Message}).");
-            }
+            await this.RegisterMenuAsync();
 
             var owner = ResolveOwnerUserId(this._config.Entries.Bot);
             Utils.WriteLine(owner is null
@@ -164,6 +185,22 @@ internal sealed class TelegramBotService : IBotNotifier
         {
             Utils.WriteLine($"Telegram bot failed to start ({ex.Message}). Bot disabled, the app keeps running.");
             this._bot = null;
+        }
+    }
+
+    /// <summary>Menu for the owner's chat only, in the current language (best-effort).</summary>
+    private async Task RegisterMenuAsync()
+    {
+        if (this._bot is null) return;
+        try
+        {
+            var menuOwner = ResolveOwnerUserId(this._config.Entries.Bot);
+            if (menuOwner is not null)
+                await this._bot.SetMyCommands(MenuCommands(this.Lang), BotCommandScope.Chat(menuOwner.Value));
+        }
+        catch (Exception ex)
+        {
+            Utils.WriteLine($"Telegram bot: command menu not registered ({ex.Message}).");
         }
     }
 
@@ -246,11 +283,12 @@ internal sealed class TelegramBotService : IBotNotifier
             if (this._host is null) return;
             if (!BotCommandParser.TryParse(text, this._botUsername, out var command, out var args)) return;
 
+            var lang = this.Lang;
             switch (command)
             {
                 case "/start":
                 case "/help":
-                    await this.ReplyAsync(owner.Value, HelpText);
+                    await this.ReplyAsync(owner.Value, HelpText(lang));
                     break;
                 case "/status":
                     await this.ReplyAsync(owner.Value, this._host.GetStatusText());
@@ -260,31 +298,41 @@ internal sealed class TelegramBotService : IBotNotifier
                     break;
                 case "/pause":
                     await this._host.SetManualPauseAsync(true);
-                    await this.ReplyAsync(owner.Value, "⏸ Tracking paused. Send /resume to continue.");
+                    await this.ReplyAsync(owner.Value, BotText.Pick(lang,
+                        "⏸ Tracking paused. Send /resume to continue.",
+                        "⏸ Отслеживание на паузе. Отправьте /resume, чтобы продолжить."));
                     break;
                 case "/resume":
                     await this._host.SetManualPauseAsync(false);
-                    await this.ReplyAsync(owner.Value, "▶️ Tracking resumed.");
+                    await this.ReplyAsync(owner.Value,
+                        BotText.Pick(lang, "▶️ Tracking resumed.", "▶️ Отслеживание возобновлено."));
                     break;
                 case "/setbio":
                     if (string.IsNullOrWhiteSpace(args))
                     {
-                        await this.ReplyAsync(owner.Value, "Usage: /setbio <text>");
+                        await this.ReplyAsync(owner.Value,
+                            BotText.Pick(lang, "Usage: /setbio <text>", "Использование: /setbio <текст>"));
                         break;
                     }
 
                     var setResult = await this._host.SetBioFromBotAsync(args);
                     await this.ReplyAsync(owner.Value, setResult switch
                     {
-                        BioPublishResult.Updated =>
+                        BioPublishResult.Updated => BotText.Pick(lang,
                             $"Bio set to: {args}\nAuto-updates are paused, send /resume to continue.",
-                        BioPublishResult.Unchanged =>
-                            $"Bio is already set to that value.\nAuto-updates are paused, send /resume to continue.",
-                        BioPublishResult.Superseded =>
+                            $"Био изменено на: {args}\nАвтообновление на паузе, отправьте /resume, чтобы продолжить."),
+                        BioPublishResult.Unchanged => BotText.Pick(lang,
+                            "Bio is already set to that value.\nAuto-updates are paused, send /resume to continue.",
+                            "Био уже такое.\nАвтообновление на паузе, отправьте /resume, чтобы продолжить."),
+                        BioPublishResult.Superseded => BotText.Pick(lang,
                             "Bio change was not applied (the app is shutting down).",
-                        BioPublishResult.RateLimited =>
+                            "Био не изменено (приложение завершает работу)."),
+                        BioPublishResult.RateLimited => BotText.Pick(lang,
                             "Telegram FLOOD_WAIT — the bio change was skipped, try again later.",
-                        _ => "Failed to set the bio (Telegram error) — nothing was changed."
+                            "Telegram FLOOD_WAIT — био не изменено, попробуйте позже.") + PauseNote(lang),
+                        _ => BotText.Pick(lang,
+                            "Failed to set the bio (Telegram error) — nothing was changed.",
+                            "Не удалось изменить био (ошибка Telegram) — ничего не изменено.") + PauseNote(lang)
                     });
                     break;
                 case "/reload":
@@ -293,8 +341,12 @@ internal sealed class TelegramBotService : IBotNotifier
                 case "/interval":
                     await this.ReplyAsync(owner.Value, await this._host.SetIntervalFromBotAsync(args));
                     break;
+                case "/lang":
+                case "/language":
+                    await this.HandleLanguageCommandAsync(owner.Value, args);
+                    break;
                 default:
-                    await this.ReplyAsync(owner.Value, HelpText);
+                    await this.ReplyAsync(owner.Value, HelpText(lang));
                     break;
             }
         }
@@ -304,19 +356,75 @@ internal sealed class TelegramBotService : IBotNotifier
         }
     }
 
+    /// <summary>After a failed /setbio the pause state is unchanged — say which it is.</summary>
+    private string PauseNote(BotLanguage lang)
+    {
+        return this._state?.ManualPause == true
+            ? BotText.Pick(lang, "\nTracking stays paused — send /resume to continue.",
+                "\nОтслеживание остаётся на паузе — отправьте /resume, чтобы продолжить.")
+            : BotText.Pick(lang, "\nTracking continues as before.", "\nОтслеживание продолжается как раньше.");
+    }
+
     private async Task SendTrackCardAsync(long chatId)
     {
         if (this._bot is null || this._host is null) return;
+        var lang = this.Lang;
         var snapshot = this._host.GetCurrentTrackSnapshot();
         if (snapshot is null)
         {
-            await this._bot.SendMessage(chatId, "No track has been seen yet — nothing to show.");
+            await this._bot.SendMessage(chatId, BotText.Pick(lang,
+                "No track has been seen yet — nothing to show.", "Треков ещё не было — показывать нечего."));
             return;
         }
 
         var cardId = this._cards.Add(snapshot);
-        await this._bot.SendMessage(chatId, CurrentTrackCard.FormatSummary(snapshot),
-            replyMarkup: CurrentTrackCard.BuildKeyboard(cardId));
+        await this._bot.SendMessage(chatId, CurrentTrackCard.FormatSummary(snapshot, lang),
+            replyMarkup: CurrentTrackCard.BuildKeyboard(cardId, lang));
+    }
+
+    /// <summary><c>/lang</c>: no argument shows the choice as buttons; "en"/"ru" switches at once.</summary>
+    private async Task HandleLanguageCommandAsync(long chatId, string args)
+    {
+        if (this._bot is null || this._host is null) return;
+        var lang = this.Lang;
+        if (string.IsNullOrWhiteSpace(args))
+        {
+            await this._bot.SendMessage(chatId,
+                BotText.Pick(lang, $"Bot language: {BotText.DisplayName(lang)}\nChoose:",
+                    $"Язык бота: {BotText.DisplayName(lang)}\nВыберите:"),
+                replyMarkup: LanguageKeyboard());
+            return;
+        }
+
+        if (!BotText.TryParse(args, out var requested))
+        {
+            await this.ReplyAsync(chatId, BotText.Pick(lang, "Usage: /lang en or /lang ru", "Использование: /lang en или /lang ru"));
+            return;
+        }
+
+        await this.ReplyAsync(chatId, await this.SwitchLanguageAsync(requested));
+    }
+
+    /// <summary>Applies a language via the host (saved to config.json) and re-labels the menu.</summary>
+    private async Task<string> SwitchLanguageAsync(BotLanguage requested)
+    {
+        var reply = await this._host!.SetLanguageFromBotAsync(requested);
+        await this.RegisterMenuAsync();
+        return reply;
+    }
+
+    internal static InlineKeyboardMarkup LanguageKeyboard()
+    {
+        return new InlineKeyboardMarkup(new[]
+        {
+            new[]
+            {
+                InlineKeyboardButton.WithCallbackData(BotText.DisplayName(BotLanguage.En),
+                    LanguageCallbackPrefix + BotText.Code(BotLanguage.En)),
+                InlineKeyboardButton.WithCallbackData(BotText.DisplayName(BotLanguage.Ru),
+                    LanguageCallbackPrefix + BotText.Code(BotLanguage.Ru))
+            }
+        });
     }
 
     /// <summary>Non-message updates: only the <c>/current</c> card buttons are handled.</summary>
@@ -347,6 +455,21 @@ internal sealed class TelegramBotService : IBotNotifier
             return;
         }
 
+        if (query.Data is { } data && data.StartsWith(LanguageCallbackPrefix, StringComparison.Ordinal))
+        {
+            if (!BotText.TryParse(data[LanguageCallbackPrefix.Length..], out var chosen))
+            {
+                await this._bot.AnswerCallbackQuery(query.Id);
+                return;
+            }
+
+            var reply = await this.SwitchLanguageAsync(chosen);
+            await this._bot.AnswerCallbackQuery(query.Id, BotText.DisplayName(chosen));
+            await this.ReplyAsync(message.Chat.Id, reply);
+            return;
+        }
+
+        var lang = this.Lang;
         if (!CurrentTrackCard.TryParseCallbackData(query.Data, out var action, out var cardId))
         {
             await this._bot.AnswerCallbackQuery(query.Id);
@@ -355,7 +478,8 @@ internal sealed class TelegramBotService : IBotNotifier
 
         if (!this._cards.TryGet(cardId, out var snapshot))
         {
-            await this._bot.AnswerCallbackQuery(query.Id, "This card has expired — send /current again.");
+            await this._bot.AnswerCallbackQuery(query.Id, BotText.Pick(lang,
+                "This card has expired — send /current again.", "Карточка устарела — отправьте /current ещё раз."));
             return;
         }
 
@@ -364,28 +488,33 @@ internal sealed class TelegramBotService : IBotNotifier
             var fresh = this._host.GetCurrentTrackSnapshot();
             if (fresh is null)
             {
-                await this._bot.AnswerCallbackQuery(query.Id, "Nothing to refresh.");
+                await this._bot.AnswerCallbackQuery(query.Id,
+                    BotText.Pick(lang, "Nothing to refresh.", "Обновлять нечего."));
                 return;
             }
 
             try
             {
                 await this._bot.EditMessageText(message.Chat.Id, message.MessageId,
-                    CurrentTrackCard.FormatSummary(fresh), replyMarkup: CurrentTrackCard.BuildKeyboard(cardId));
+                    CurrentTrackCard.FormatSummary(fresh, lang),
+                    replyMarkup: CurrentTrackCard.BuildKeyboard(cardId, lang));
                 // The buttons follow the card only once the card really shows the new track.
                 this._cards.TryReplace(cardId, fresh);
-                await this._bot.AnswerCallbackQuery(query.Id, "Updated.");
+                await this._bot.AnswerCallbackQuery(query.Id, BotText.Pick(lang, "Updated.", "Обновлено."));
             }
             catch (ApiRequestException ex) when (ex.Message.Contains("not modified",
                                                      StringComparison.OrdinalIgnoreCase))
             {
-                await this._bot.AnswerCallbackQuery(query.Id, "Already up to date.");
+                await this._bot.AnswerCallbackQuery(query.Id,
+                    BotText.Pick(lang, "Already up to date.", "Уже актуально."));
             }
             catch (ApiRequestException ex)
             {
                 // E.g. the message is too old to edit: keep the old snapshot, tell the user.
                 Utils.WriteLine($"Telegram bot: card refresh failed: {ex.Message}");
-                await this._bot.AnswerCallbackQuery(query.Id, "Could not update this card — send /current again.");
+                await this._bot.AnswerCallbackQuery(query.Id, BotText.Pick(lang,
+                    "Could not update this card — send /current again.",
+                    "Не удалось обновить карточку — отправьте /current ещё раз."));
             }
 
             return;
@@ -395,7 +524,8 @@ internal sealed class TelegramBotService : IBotNotifier
         {
             // The lookup is a network call: answer the button first (Telegram expects a
             // quick answer), then send the text when it arrives.
-            await this._bot.AnswerCallbackQuery(query.Id, "Looking up the lyrics…");
+            await this._bot.AnswerCallbackQuery(query.Id,
+                BotText.Pick(lang, "Looking up the lyrics…", "Ищу текст…"));
             LyricsResult result;
             try
             {
@@ -407,7 +537,7 @@ internal sealed class TelegramBotService : IBotNotifier
                 result = LyricsResult.Failed;
             }
 
-            foreach (var part in CurrentTrackCard.FormatLyricsText(snapshot, result))
+            foreach (var part in CurrentTrackCard.FormatLyricsText(snapshot, result, lang))
                 await this.ReplyToCardAsync(message, part, linkPreview: false);
             return;
         }
@@ -416,9 +546,9 @@ internal sealed class TelegramBotService : IBotNotifier
         await this._bot.AnswerCallbackQuery(query.Id);
         var text = action switch
         {
-            TrackCardAction.Link => CurrentTrackCard.FormatLink(snapshot),
-            TrackCardAction.Info => CurrentTrackCard.FormatInfo(snapshot),
-            _ => CurrentTrackCard.FormatLyricsSearch(snapshot)
+            TrackCardAction.Link => CurrentTrackCard.FormatLink(snapshot, lang),
+            TrackCardAction.Info => CurrentTrackCard.FormatInfo(snapshot, lang),
+            _ => CurrentTrackCard.FormatLyricsSearch(snapshot, lang)
         };
         await this.ReplyToCardAsync(message, text, linkPreview: true);
     }
