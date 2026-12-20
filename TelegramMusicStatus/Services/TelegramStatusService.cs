@@ -82,7 +82,8 @@ public class TelegramStatusService : ITelegramStatusService
 
     public event Func<string?, Task>? BioChanged;
 
-    public long UserId => this._telegramClient?.UserId ?? 0;
+    /// <summary>Logged-in account id (0 while not authenticated), read through the bio boundary.</summary>
+    public long UserId => this._bioClient?.UserId ?? this._telegramClient?.UserId ?? 0;
 
     /// <summary>
     ///     Late-bound hook (wired by the host to <see cref="RestoreBioService" />): receives
@@ -191,7 +192,8 @@ public class TelegramStatusService : ITelegramStatusService
                 {
                     Utils.WriteLine(
                         $"Too soon to retry auth. Next attempt in {this._authRetryDelayMinutes - timeSinceLastAttempt.TotalMinutes:F1} minutes");
-                    return true;
+                    // Not authenticated by this call: callers must not retry as if it were.
+                    return false;
                 }
             }
 
@@ -213,7 +215,7 @@ public class TelegramStatusService : ITelegramStatusService
                 }
                 catch (RpcException ex) when (ex.Code == 420)
                 {
-                    var waitSeconds = this.ExtractWaitTime(ex);
+                    var waitSeconds = ExtractWaitTime(ex);
                     lock (this._authStateLock)
                     {
                         this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
@@ -286,10 +288,17 @@ public class TelegramStatusService : ITelegramStatusService
         }
     }
 
-    private int ExtractWaitTime(RpcException ex)
+    /// <summary>
+    ///     FLOOD_WAIT duration. WTelegramClient normalises the message to "FLOOD_WAIT_X" and
+    ///     carries the number in <see cref="RpcException.X" />; the message is parsed only as
+    ///     a fallback for other client versions.
+    /// </summary>
+    internal static int ExtractWaitTime(RpcException ex)
     {
+        if (ex.X > 0) return ex.X;
         var message = ex.Message ?? string.Empty;
-        if (int.TryParse(message.Replace("FLOOD_WAIT_", "").Split(' ').FirstOrDefault(), out var seconds))
+        if (int.TryParse(message.Replace("FLOOD_WAIT_", "").Split(' ').FirstOrDefault(), out var seconds) &&
+            seconds > 0)
             return seconds;
         return 60;
     }
@@ -370,7 +379,7 @@ public class TelegramStatusService : ITelegramStatusService
         }
         catch (RpcException ex) when (ex.Code == 420)
         {
-            var waitSeconds = this.ExtractWaitTime(ex);
+            var waitSeconds = ExtractWaitTime(ex);
             lock (this._authStateLock)
             {
                 this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
@@ -400,7 +409,7 @@ public class TelegramStatusService : ITelegramStatusService
                 }
                 catch (RpcException retryEx) when (retryEx.Code == 420)
                 {
-                    var retryWait = this.ExtractWaitTime(retryEx);
+                    var retryWait = ExtractWaitTime(retryEx);
                     lock (this._authStateLock)
                     {
                         this._authBlockedUntil = DateTime.UtcNow.AddSeconds(retryWait);
@@ -484,8 +493,11 @@ public class TelegramStatusService : ITelegramStatusService
                 return await this.ChangeUserBioAsync(defaultBios[0], kind, expectedGeneration)
                     .ConfigureAwait(false);
             default:
-                return await this.ChangeUserBioAsync(this.GetRandomBio(defaultBios) ?? string.Empty, kind,
-                    expectedGeneration).ConfigureAwait(false);
+                // Every candidate equals the current bio (duplicates in UserBio): it is
+                // already a default bio — never fall back to writing an empty one.
+                var pick = this.GetRandomBio(defaultBios);
+                if (pick is null) return BioPublishResult.Unchanged;
+                return await this.ChangeUserBioAsync(pick, kind, expectedGeneration).ConfigureAwait(false);
         }
     }
 
@@ -540,11 +552,28 @@ public class TelegramStatusService : ITelegramStatusService
 
     private async Task<string?> GetCurrentBio()
     {
+        // Same FLOOD_WAIT pre-check as the write path: no profile read during a ban.
+        lock (this._authStateLock)
+        {
+            if (DateTime.UtcNow < this._authBlockedUntil) return null;
+        }
+
         try
         {
             // Auth guard lives inside the production adapter (throws when unauthenticated);
             // test doubles serve their own live value without any session.
             return await this.Bio.GetBioAsync();
+        }
+        catch (RpcException ex) when (ex.Code == 420)
+        {
+            var waitSeconds = ExtractWaitTime(ex);
+            lock (this._authStateLock)
+            {
+                this._authBlockedUntil = DateTime.UtcNow.AddSeconds(waitSeconds);
+            }
+
+            Utils.WriteLine($"FLOOD_WAIT when reading the bio: blocked for {waitSeconds} seconds.");
+            return null;
         }
         catch (RpcException ex) when (ex.Code == 401 || ex.Code == 403)
         {

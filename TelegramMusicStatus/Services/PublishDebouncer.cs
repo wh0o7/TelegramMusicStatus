@@ -11,6 +11,10 @@ public sealed class PublishDebouncer
 {
     private readonly TimeProvider _time;
 
+    // The polling loop (ShouldPublish/MarkInterrupted) and bot commands (/pause → Clear) run
+    // on different threads: every transition happens under this lock.
+    private readonly object _lock = new();
+
     private string? _pendingKey;
     private long _firstSeen;
     private bool _interrupted;
@@ -28,36 +32,39 @@ public sealed class PublishDebouncer
     /// </summary>
     public bool ShouldPublish(string key, TimeSpan delay)
     {
-        if (string.IsNullOrEmpty(key))
-            return false;
-
-        if (delay <= TimeSpan.Zero)
+        lock (this._lock)
         {
-            this._pendingKey = null;
-            return true;
+            if (string.IsNullOrEmpty(key))
+                return false;
+
+            if (delay <= TimeSpan.Zero)
+            {
+                this._pendingKey = null;
+                return true;
+            }
+
+            var now = this._time.GetTimestamp();
+
+            if (!string.Equals(this._pendingKey, key, StringComparison.Ordinal))
+            {
+                // Track change (or first sighting): restart the window, publish nothing yet.
+                this._pendingKey = key;
+                this._firstSeen = now;
+                this._interrupted = false;
+                return false;
+            }
+
+            if (this._interrupted)
+            {
+                // The previous round contained provider errors: re-confirm this track from
+                // scratch instead of resuming the old window purely on elapsed time.
+                this._interrupted = false;
+                this._firstSeen = now;
+                return false;
+            }
+
+            return this._time.GetElapsedTime(this._firstSeen) >= delay;
         }
-
-        var now = this._time.GetTimestamp();
-
-        if (!string.Equals(this._pendingKey, key, StringComparison.Ordinal))
-        {
-            // Track change (or first sighting): restart the window, publish nothing yet.
-            this._pendingKey = key;
-            this._firstSeen = now;
-            this._interrupted = false;
-            return false;
-        }
-
-        if (this._interrupted)
-        {
-            // The previous round contained provider errors: re-confirm this track from
-            // scratch instead of resuming the old window purely on elapsed time.
-            this._interrupted = false;
-            this._firstSeen = now;
-            return false;
-        }
-
-        return this._time.GetElapsedTime(this._firstSeen) >= delay;
     }
 
     /// <summary>
@@ -67,13 +74,19 @@ public sealed class PublishDebouncer
     /// </summary>
     public void MarkInterrupted()
     {
-        if (this._pendingKey is not null) this._interrupted = true;
+        lock (this._lock)
+        {
+            if (this._pendingKey is not null) this._interrupted = true;
+        }
     }
 
     /// <summary>Drops the pending publication (confirmed stop, /pause, manual set).</summary>
     public void Clear()
     {
-        this._pendingKey = null;
-        this._interrupted = false;
+        lock (this._lock)
+        {
+            this._pendingKey = null;
+            this._interrupted = false;
+        }
     }
 }

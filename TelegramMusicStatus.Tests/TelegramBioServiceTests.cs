@@ -374,12 +374,16 @@ public class TelegramBioServiceTests : IDisposable
         Assert.Equal(BioPublishResult.Updated,
             await this._service.ChangeUserBioAsync("Now Playing: Artist - Title", BioUpdateKind.Automatic));
 
-        // Three rate-limited evaluations (no request goes out) must not exhaust the budget.
+        // Three rate-limited evaluations must not exhaust the budget — and no request goes
+        // out at all: the guard read honours the FLOOD_WAIT block like the write does.
+        var callsBefore = this._bio.GetCalls + this._bio.SetCalls;
         for (var i = 0; i < RestoreBioService.MaxRestoreAttempts; i++)
         {
             this._service.SuspendWritesFor(TimeSpan.FromMinutes(1));
-            Assert.Equal(RestoreOutcome.NotDue, await restore.TryRestoreAsync(ignoreIdleWindow: true));
+            Assert.Equal(RestoreOutcome.Unavailable, await restore.TryRestoreAsync(ignoreIdleWindow: true));
         }
+
+        Assert.Equal(callsBefore, this._bio.GetCalls + this._bio.SetCalls);
 
         // The episode is still healthy: once the block lifts, the restore goes through.
         this._service.SuspendWritesFor(TimeSpan.FromMilliseconds(-1));

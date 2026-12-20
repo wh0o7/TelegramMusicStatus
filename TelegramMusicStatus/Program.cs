@@ -15,8 +15,19 @@ internal static class Program
         catch (Exception ex)
         {
             Utils.WriteLine($"Fatal error: {ex.Message}");
-            Console.WriteLine("Press any key to exit...");
-            Console.ReadKey();
+            if (!Console.IsInputRedirected)
+            {
+                Console.WriteLine("Press any key to exit...");
+                try
+                {
+                    Console.ReadKey();
+                }
+                catch (InvalidOperationException)
+                {
+                    // No interactive console attached.
+                }
+            }
+
             Environment.Exit(1);
         }
     }

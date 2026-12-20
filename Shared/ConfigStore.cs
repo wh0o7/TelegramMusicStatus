@@ -17,6 +17,7 @@ public sealed class ConfigStore
 {
     private static readonly TimeSpan CrossLockTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CrossLockRetryDelay = TimeSpan.FromMilliseconds(50);
+    private const int MoveAttempts = 5;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -120,7 +121,6 @@ public sealed class ConfigStore
 
         var tempPath = Path.Combine(directory,
             Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
-        var wroteInPlace = false;
 
         // Existing config keeps its permissions; a NEW file gets 0600 — never a
         // world-readable default. The mode is applied right after the temp file is
@@ -146,8 +146,20 @@ public sealed class ConfigStore
 
         try
         {
-            await using (var tempStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                         FileShare.None, bufferSize: 4096, FileOptions.Asynchronous))
+            var streamOptions = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 4096,
+                Options = FileOptions.Asynchronous
+            };
+            // Create the temp file with the restrictive mode from the very first syscall
+            // (the umask can only remove bits), then pin the exact mode below.
+            if (mode is { } createMode && !OperatingSystem.IsWindows())
+                streamOptions.UnixCreateMode = createMode;
+
+            await using (var tempStream = new FileStream(tempPath, streamOptions))
             {
                 if (mode is { } m && !OperatingSystem.IsWindows())
                 {
@@ -169,7 +181,7 @@ public sealed class ConfigStore
             try
             {
                 // Atomic replace on the same filesystem (covers normal files and most mounts).
-                File.Move(tempPath, fullPath, overwrite: true);
+                await MoveWithRetryAsync(tempPath, fullPath, ct).ConfigureAwait(false);
             }
             catch (Exception moveFailure) when (moveFailure is IOException or UnauthorizedAccessException)
             {
@@ -192,16 +204,16 @@ public sealed class ConfigStore
                     "[ConfigStore] WARNING: atomic config replace is not available on this filesystem " +
                     $"({moveFailure.GetType().Name}); AllowNonAtomicConfigWrites=true — falling back to a " +
                     "non-atomic in-place write (a concurrent writer may lose its change).");
-                wroteInPlace = true;
                 await File.WriteAllTextAsync(fullPath, json, ct).ConfigureAwait(false);
             }
         }
         finally
         {
-            // Remove the temp file if the move did not consume it (failure or fallback path).
+            // Remove the temp file if the move did not consume it (failure or fallback path):
+            // it is a full copy of the config, secrets included, and must never pile up.
             try
             {
-                if (!wroteInPlace && File.Exists(tempPath))
+                if (File.Exists(tempPath))
                     File.Delete(tempPath);
             }
             catch (IOException)
@@ -209,6 +221,30 @@ public sealed class ConfigStore
             }
             catch (UnauthorizedAccessException)
             {
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <c>File.Move(overwrite)</c> with a short retry: on Windows a concurrent reader
+    ///     (another process reading config.json without FILE_SHARE_DELETE) makes the replace
+    ///     fail transiently with a sharing violation. Persistent failures still surface and
+    ///     follow the caller's fallback policy.
+    /// </summary>
+    private static async Task MoveWithRetryAsync(string source, string destination, CancellationToken ct)
+    {
+        for (var attempt = 1;; attempt++)
+        {
+            try
+            {
+                File.Move(source, destination, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < MoveAttempts && OperatingSystem.IsWindows() &&
+                                       ex is IOException or UnauthorizedAccessException &&
+                                       !Directory.Exists(destination))
+            {
+                await Task.Delay(CrossLockRetryDelay, ct).ConfigureAwait(false);
             }
         }
     }

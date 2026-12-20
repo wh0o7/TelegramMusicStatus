@@ -258,7 +258,8 @@ public class ConfigStoreTests : IDisposable
 
         Assert.Contains("AllowNonAtomicConfigWrites", ex.Message);
         Assert.True(Directory.Exists(dirTarget)); // original target untouched
-        Assert.False(File.Exists(dirTarget + ".tmp") || Directory.Exists(dirTarget + ".tmp"));
+        // Temp files are "<name>.<guid>.tmp" next to the target: none may be left behind.
+        Assert.Empty(Directory.GetFiles(this._directory, "*.tmp"));
     }
 
     [Fact]

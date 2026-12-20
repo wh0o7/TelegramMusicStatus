@@ -23,6 +23,16 @@ public static class MainConfigValidation
         "artist", "title", "album", "source", "source_icon", "duration", "original_bio", "indicator"
     };
 
+    /// <summary>
+    ///     Spotify is tracked only with a complete configuration: the app section plus a token
+    ///     or a token response (the service cannot be constructed otherwise).
+    /// </summary>
+    public static bool IsSpotifyEnabled(MainConfig config)
+    {
+        return config.SpotifyApp is not null && config.SpotifyAccount is { } account &&
+               (!string.IsNullOrEmpty(account.BearerToken) || account.Response is not null);
+    }
+
     public static ValidationResult Validate(MainConfig? config)
     {
         if (config is null)
@@ -58,6 +68,9 @@ public static class MainConfigValidation
                  && config.SpotifyAccount.Response is null
                  && string.IsNullOrWhiteSpace(config.SpotifyApp.ClientId))
             errors.Add("Spotify is configured without credentials (SpotifyAccount has no token/response and SpotifyApp.ClientId is empty).");
+        else if (!IsSpotifyEnabled(config))
+            warnings.Add("SpotifyAccount has neither BearerToken nor Response — Spotify playback tracking is disabled " +
+                         "(run SpotifyBearerTokenGetter).");
 
         if (config.LastFmApi is null)
             warnings.Add("LastFmApi is not configured — Last.fm tracking is disabled.");

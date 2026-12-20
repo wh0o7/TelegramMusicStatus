@@ -15,8 +15,8 @@ public static class BotCommandParser
         args = string.Empty;
         if (string.IsNullOrWhiteSpace(text) || text[0] != '/') return false;
 
-        var space = text.IndexOf(' ');
-        if (space < 0) space = text.Length;
+        var space = 0;
+        while (space < text.Length && !char.IsWhiteSpace(text[space])) space++;
         command = text[..space].ToLowerInvariant();
         args = text[space..].TrimStart();
 

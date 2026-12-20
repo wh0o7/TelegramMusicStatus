@@ -123,12 +123,14 @@ public class CrossProcessConfigTests
         var binRoot = Path.Combine(dir.FullName, "TelegramMusicStatus.Tests.Helper", "bin");
         if (!Directory.Exists(binRoot)) return null;
 
-        // Prefer the configuration this test run uses.
-        var preferred = Path.GetFileName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+        // Prefer the build configuration and framework this test run uses (bin/<config>/<tfm>),
+        // so a stale helper from the other configuration is never picked when both exist.
+        var testBin = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+        var preferred = Path.Combine(testBin.Parent?.Name ?? "", testBin.Name);
         var candidates = Directory.EnumerateFiles(binRoot, "TelegramMusicStatus.Tests.Helper.dll",
             SearchOption.AllDirectories).ToList();
         return candidates.FirstOrDefault(c => c.Contains(Path.DirectorySeparatorChar + preferred + Path.DirectorySeparatorChar,
                    StringComparison.OrdinalIgnoreCase))
-               ?? candidates.FirstOrDefault();
+               ?? candidates.OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
     }
 }

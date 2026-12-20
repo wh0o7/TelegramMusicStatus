@@ -64,6 +64,9 @@ internal sealed class FakeBioClient : ITelegramBioClient
 {
     public List<string?> Writes { get; } = [];
     public string? Live { get; set; }
+
+    /// <summary>Logged-in account; 0 simulates "not authenticated yet".</summary>
+    public long UserId { get; set; } = 777;
     public int SetCalls { get; private set; }
     public int GetCalls { get; private set; }
 

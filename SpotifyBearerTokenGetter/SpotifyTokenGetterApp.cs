@@ -91,6 +91,15 @@ internal sealed class SpotifyTokenGetterApp
 
             var clientId = this._clientId!;
             var clientSecret = this._clientSecret!;
+            if (File.Exists(this._store.FilePath))
+            {
+                // Same write-mode opt-in as the main app (single-file Docker mounts).
+                var existing = await this._store.ReadAsync();
+                this._store.AllowInPlaceFallback =
+                    existing["AllowNonAtomicConfigWrites"] is JsonValue allow &&
+                    allow.TryGetValue<bool>(out var allowed) && allowed;
+            }
+
             await this._store.PatchAsync(config =>
             {
                 if (config["SpotifyApp"] is not JsonObject spotifyApp)

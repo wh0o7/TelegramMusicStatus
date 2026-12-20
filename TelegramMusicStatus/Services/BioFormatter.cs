@@ -50,7 +50,9 @@ public static class BioFormatter
     /// </summary>
     public static string ApplyLengthLimit(string text)
     {
-        if (TextElementLength(text) <= MaxBioLength)
+        // Measured in UTF-16 units — the same unit as the truncation budget and the legacy
+        // formatter — so a text of ≤70 graphemes but >70 units (emoji, flags) is still cut.
+        if (text.Length <= MaxBioLength)
             return text;
         return TruncateToCharBudget(text, MaxBioLength - 3) + "...";
     }
@@ -126,8 +128,15 @@ public static class BioFormatter
             if (value.Length != 0)
                 continue;
             var pattern = @"(\s*[—–-]\s*)?\{" + Regex.Escape(name) + @"\}(\s*[—–-]\s*)?";
-            result = Regex.Replace(result, pattern, "", RegexOptions.None);
+            // Between two neighbours ("{artist} - {album} - {title}") keep one separator;
+            // at an edge drop the dangling one.
+            result = Regex.Replace(result, pattern,
+                m => m.Groups[1].Success && m.Groups[2].Success ? m.Groups[2].Value : "");
         }
+
+        // Tidy up the template only (before values are inserted, so brackets inside a real
+        // title stay intact): drop bracket pairs left empty by removed values ("({album})").
+        result = Regex.Replace(result, @"[\(\[]\s*[\)\]]", "");
 
         // Pass 2 (single): substitute remaining placeholders. Values are never re-scanned,
         // so a title that itself contains "{...}" stays literal.
@@ -137,9 +146,7 @@ public static class BioFormatter
             return values.TryGetValue(name, out var value) ? value : match.Value;
         });
 
-        // Tidy up: drop bracket pairs left empty by removed values ("({album})" → ""),
-        // collapse the doubles left behind and trim.
-        result = Regex.Replace(result, @"[\(\[\{]\s*[\)\]\}]", "");
+        // Collapse the doubles left behind and trim.
         result = Regex.Replace(result, @"\s{2,}", " ");
         return result.Trim();
     }

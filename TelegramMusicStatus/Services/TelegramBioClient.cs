@@ -12,6 +12,9 @@ namespace TelegramMusicStatus.Services;
 /// </summary>
 internal interface ITelegramBioClient
 {
+    /// <summary>Logged-in Telegram user id; 0 while not authenticated.</summary>
+    long UserId { get; }
+
     /// <summary>Returns the current bio from Telegram, or <c>null</c> when unreadable.</summary>
     Task<string?> GetBioAsync();
 
@@ -28,6 +31,8 @@ internal sealed class WTelegramBioClient : ITelegramBioClient
     {
         this._client = client;
     }
+
+    public long UserId => this._client.UserId;
 
     public async Task<string?> GetBioAsync()
     {

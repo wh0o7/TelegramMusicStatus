@@ -53,6 +53,8 @@ public sealed class RestoreBioService
     private bool _restoreBlocked;
     private int _restoreAttempts;
     private bool _wasPlaying;
+    private int _captureReadFailures;
+    internal const int MaxCaptureReadFailures = 3;
 
     public RestoreBioService(ITelegramStatusService telegram, IConfig<MainConfig> config, AppState state,
         string? stateFilePath = null)
@@ -101,10 +103,14 @@ public sealed class RestoreBioService
             var live = await this._telegram.GetUserBioAsync();
             if (live is not null)
                 await this.TryCaptureAsync(live);
+            else if (this._telegram.UserId != 0)
+            {
+                this.NoteCaptureReadFailed();
+            }
             else
             {
-                this._captureGivenUp = true;
-                Utils.WriteLine("RestoreBio: could not read the current bio — original not captured this session.");
+                // Not logged in yet (FLOOD_WAIT/network at startup): retried after login.
+                Utils.WriteLine("RestoreBio: Telegram is not authenticated yet — original capture postponed.");
             }
         }
 
@@ -152,14 +158,20 @@ public sealed class RestoreBioService
     ///     (no profile fetch per polling tick). <paramref name="ignoreIdleWindow" /> is used
     ///     by /pause and shutdown, which restore immediately.
     /// </summary>
-    public async Task<RestoreOutcome> TryRestoreAsync(bool ignoreIdleWindow = false)
+    public async Task<RestoreOutcome> TryRestoreAsync(bool ignoreIdleWindow = false,
+        int? expectedGeneration = null)
     {
         if (!this.Enabled) return RestoreOutcome.NotDue;
 
         // Capture the generation before any network work: a /setbio, /resume, /reload or
         // shutdown during the guard-read or the write itself invalidates this attempt
-        // (the write re-validates it inside the single decision point).
-        var generation = this._state.Generation;
+        // (the write re-validates it inside the single decision point). A caller that made
+        // its decision earlier (the polling tick) passes the generation of that decision.
+        var generation = expectedGeneration ?? this._state.Generation;
+        if (generation != this._state.Generation) return RestoreOutcome.NotDue;
+
+        // State loading is deferred until the account is known (see EnsureStateAsync).
+        await this.EnsureStateAsync();
 
         // The feature may have been enabled later via /reload: capture on first use
         // (a single profile read, not one per tick; a failed read gives up for the session).
@@ -168,7 +180,9 @@ public sealed class RestoreBioService
             var captured = await this._telegram.GetUserBioAsync();
             if (captured is null)
             {
-                this._captureGivenUp = true;
+                // Give up only for an authenticated session; unauthenticated reads cost no
+                // network (the adapter refuses them) and are retried once logged in.
+                if (this._telegram.UserId != 0) this.NoteCaptureReadFailed();
                 return RestoreOutcome.Unavailable;
             }
 
@@ -226,6 +240,17 @@ public sealed class RestoreBioService
         }
     }
 
+    /// <summary>
+    ///     A failed read (network, FLOOD_WAIT block) is retried on later evaluations; only
+    ///     <see cref="MaxCaptureReadFailures" /> failures in a session give the capture up.
+    /// </summary>
+    private void NoteCaptureReadFailed()
+    {
+        if (++this._captureReadFailures < MaxCaptureReadFailures) return;
+        this._captureGivenUp = true;
+        Utils.WriteLine("RestoreBio: could not read the current bio — original not captured this session.");
+    }
+
     private TimeSpan IdleFor()
     {
         if (this._lastPlayingAtUtc is not null && !this._sawPlayingThisSession)
@@ -239,6 +264,16 @@ public sealed class RestoreBioService
 
     private async Task TryCaptureAsync(string live)
     {
+        if (this._lastSetBio is not null && SameBio(live, this._lastSetBio))
+        {
+            // A late capture (login happened after the app already wrote a status) would
+            // read the app's own output — never take that as the user's original.
+            this._captureGivenUp = true;
+            Utils.WriteLine(
+                "RestoreBio: the current bio was written by this app — not saving it as the original.");
+            return;
+        }
+
         if (Utils.IsValidTrackInfoFormat(live, this._config.Entries.PlayingIndicator))
         {
             // Leftover track status from a previous run: never save it as "original".
@@ -258,6 +293,9 @@ public sealed class RestoreBioService
     {
         if (this._stateLoaded) return;
         if (!this.Enabled) return; // retried later if /reload enables the feature
+        // Unknown account (not logged in yet): loading now would skip the account-mismatch
+        // check and could adopt another account's baseline — retried once logged in.
+        if (this._telegram.UserId == 0) return;
         this._stateLoaded = true;
 
         this._stateStore = new ConfigStore(this._stateFilePath);
@@ -301,13 +339,17 @@ public sealed class RestoreBioService
             this._lastPlayingAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(atMs).UtcDateTime;
     }
 
-    private Task OnBioChangedAsync(string? bio)
+    private async Task OnBioChangedAsync(string? bio)
     {
+        // Load persisted state first: a deferred first load (login happened later) must not
+        // replace this session's write with the stale LastSet from the file.
+        await this.EnsureStateAsync();
+
         // Every successful write is remembered as "the app set this" — the restore guard
         // compares the live bio against exactly this value. File persistence is skipped
         // while the feature is off (zero footprint by default).
         this._lastSetBio = bio ?? "";
-        return this.Enabled ? this.PersistStateAsync() : Task.CompletedTask;
+        if (this.Enabled) await this.PersistStateAsync();
     }
 
     private async Task PersistStateAsync()
@@ -322,13 +364,23 @@ public sealed class RestoreBioService
         var hasOriginal = this._hasOriginal;
         var lastSet = this._lastSetBio;
 
-        await this._stateStore.PatchAsync(doc =>
+        try
         {
-            if (accountId != 0) doc["AccountId"] = accountId;
-            if (hasOriginal) doc["OriginalBio"] = original ?? "";
-            if (lastSet is not null) doc["LastSet"] = lastSet;
-            if (lastPlayingAt is not null) doc["LastPlayingAt"] = new DateTimeOffset(lastPlayingAt.Value).ToUnixTimeMilliseconds();
-        });
+            await this._stateStore.PatchAsync(doc =>
+            {
+                if (accountId != 0) doc["AccountId"] = accountId;
+                if (hasOriginal) doc["OriginalBio"] = original ?? "";
+                if (lastSet is not null) doc["LastSet"] = lastSet;
+                if (lastPlayingAt is not null)
+                    doc["LastPlayingAt"] = new DateTimeOffset(lastPlayingAt.Value).ToUnixTimeMilliseconds();
+            });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Persistence is best-effort: a read-only directory or a failed replace must not
+            // abort startup or a tick — in-memory state keeps working for this session.
+            Utils.WriteLine($"RestoreBio: could not save {this._stateFilePath} ({ex.Message}).");
+        }
     }
 
     private static bool SameBio(string? a, string? b)
