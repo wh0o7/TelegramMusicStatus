@@ -1,8 +1,12 @@
-﻿
+
 Microsoft Visual Studio Solution File, Format Version 12.00
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TelegramMusicStatus", "TelegramMusicStatus\TelegramMusicStatus.csproj", "{06F0C072-0549-452B-8CF7-8D97165EDC74}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SpotifyBearerTokenGetter", "SpotifyBearerTokenGetter\SpotifyBearerTokenGetter.csproj", "{DA473DDC-BAFD-4E76-ADE1-A6BDC46DDAEB}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TelegramMusicStatus.Tests", "TelegramMusicStatus.Tests\TelegramMusicStatus.Tests.csproj", "{7731467F-A2FA-4F06-A00D-AFA0B381B9A9}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TelegramMusicStatus.Tests.Helper", "TelegramMusicStatus.Tests.Helper\TelegramMusicStatus.Tests.Helper.csproj", "{3B1E5C7A-9D2F-4E8B-A6C1-5F0D2E9B7C41}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -18,5 +22,13 @@ Global
 		{DA473DDC-BAFD-4E76-ADE1-A6BDC46DDAEB}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{DA473DDC-BAFD-4E76-ADE1-A6BDC46DDAEB}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{DA473DDC-BAFD-4E76-ADE1-A6BDC46DDAEB}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7731467F-A2FA-4F06-A00D-AFA0B381B9A9}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7731467F-A2FA-4F06-A00D-AFA0B381B9A9}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7731467F-A2FA-4F06-A00D-AFA0B381B9A9}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7731467F-A2FA-4F06-A00D-AFA0B381B9A9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3B1E5C7A-9D2F-4E8B-A6C1-5F0D2E9B7C41}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3B1E5C7A-9D2F-4E8B-A6C1-5F0D2E9B7C41}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3B1E5C7A-9D2F-4E8B-A6C1-5F0D2E9B7C41}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3B1E5C7A-9D2F-4E8B-A6C1-5F0D2E9B7C41}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

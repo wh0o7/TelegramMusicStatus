@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      # Optional cross-OS verification (spec-allowed): the same checks on Linux and Windows.
+      # The test step runs under bash on both, so the trx parsing logic is unchanged.
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Show dotnet info
+        run: dotnet --info
+
+      - name: Build
+        run: dotnet build TelegramMusicStatus.sln -c Release
+
+      - name: Test
+        shell: bash
+        run: |
+          set +e
+          dotnet test TelegramMusicStatus.sln -c Release --no-build \
+            --verbosity normal --blame-hang-timeout 180s \
+            --logger "trx;LogFileName=results.trx" --results-directory TestResults
+          STATUS=$?
+          set -e
+          TOTAL=$(sed -n 's/.*Counters total="\([0-9]*\)".*/\1/p' TestResults/results.trx | head -1)
+          echo "Executed tests: ${TOTAL:-none}"
+          if [ "$STATUS" -ne 0 ]; then
+            # Surface failing test names as annotations (readable via the Checks API).
+            python3 - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          for path in glob.glob('TestResults/*.trx'):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception as exc:
+                  print(f"::error::could not parse {path}: {exc}")
+                  continue
+              for result in root.findall('.//t:UnitTestResult', ns):
+                  outcome = result.get('outcome') or ''
+                  if outcome in ('Passed', 'NotRunnable'):
+                      continue
+                  name = (result.get('testName') or 'unknown').replace('\n', ' ')
+                  message = ''
+                  msg_el = result.find('.//t:Message', ns)
+                  if msg_el is not None and msg_el.text:
+                      message = msg_el.text.replace('\n', ' ')[:800]
+                  print(f"::error title=Test {outcome}::{name} — {message}")
+          PY
+            exit $STATUS
+          fi
+          test -n "$TOTAL" && test "$TOTAL" -gt 0
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-results-${{ matrix.os }}
+          path: TestResults/
+          if-no-files-found: ignore

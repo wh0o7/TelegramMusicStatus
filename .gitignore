@@ -1,6 +1,13 @@
 bin/
 obj/
 /packages/
+TestResults/
+telegram-status.log*
+# Runtime files with credentials/state — never commit them.
+config.json
+bio-state.json
+*.lock
+*.tmp
 riderModule.iml
 /_ReSharper.Caches/
 .idea/

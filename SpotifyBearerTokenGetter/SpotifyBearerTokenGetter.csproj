@@ -2,15 +2,17 @@
 
     <PropertyGroup>
         <OutputType>Exe</OutputType>
-        <TargetFramework>net10.0</TargetFramework>
-        <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
         <ApplicationIcon>spotifybearertokengettericon.ico</ApplicationIcon>
     </PropertyGroup>
 
     <ItemGroup>
         <PackageReference Include="SpotifyAPI.Web" Version="7.4.2"/>
         <PackageReference Include="SpotifyAPI.Web.Auth" Version="7.4.2"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <!-- Shared config store: one source file, no duplicated logic between projects. -->
+        <Compile Include="..\Shared\ConfigStore.cs" Link="Config\ConfigStore.cs"/>
     </ItemGroup>
 
 </Project>
